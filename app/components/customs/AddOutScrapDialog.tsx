@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Dialog,
   DialogTitle,
@@ -27,6 +27,8 @@ import { useToast } from '@/app/components/ToastProvider';
 import { formatQty } from '@/lib/utils/format';
 import { SCRAP_CUSTOMS_TYPES } from '@/lib/validators/constants/customs-document-types';
 
+import { useScrapDocumentNumber } from '@/lib/use-scrap-document-number';
+
 interface ScrapItem {
   id: number;
   scrapCode: string;
@@ -51,7 +53,6 @@ interface FormData {
   registrationDate: Dayjs | null;
   incomingPpkekNumbers: string[];
   customsDocumentType: string;
-  transactionNumber: string;
 }
 
 interface AddOutScrapDialogProps {
@@ -87,10 +88,11 @@ export function AddOutScrapDialog({
     registrationDate: null,
     incomingPpkekNumbers: [],
     customsDocumentType: 'BC25',
-    transactionNumber: '',
   });
 
-  const [errors, setErrors] = useState<Partial<Record<keyof FormData, string>>>({});
+  const number = useScrapDocumentNumber(open, 'OUT', formData.date?.isValid() ? formData.date.format('YYYY-MM-DD') : undefined);
+  const submitting = useRef(false);
+  const [errors, setErrors] = useState<Partial<Record<keyof FormData | 'transactionNumber', string>>>({});
   const [stockCheckResult, setStockCheckResult] = useState<{
     currentStock: number;
     available: boolean;
@@ -198,7 +200,8 @@ export function AddOutScrapDialog({
   }, [formData.scrapCode, formData.uom, formData.qty, formData.date?.format('YYYY-MM-DD')]);
 
   const validateForm = (): boolean => {
-    const newErrors: Partial<Record<keyof FormData, string>> = {};
+    const newErrors: Partial<Record<keyof FormData | 'transactionNumber', string>> = {};
+    if (Array.from(number.value.trim()).length > 50) newErrors.transactionNumber = 'Document Number cannot exceed 50 characters';
 
     if (!formData.date) {
       newErrors.date = 'Date is required';
@@ -258,11 +261,13 @@ export function AddOutScrapDialog({
   };
 
   const handleSubmit = async () => {
+    if (submitting.current || number.pending) return;
     if (!validateForm()) {
       toast.error('Please fix validation errors');
       return;
     }
 
+    submitting.current = true;
     setLoading(true);
     try {
       const response = await fetch('/api/customs/scrap-transactions/out', {
@@ -271,6 +276,8 @@ export function AddOutScrapDialog({
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
+          transactionNumber: number.value,
+          documentNumberIntent: number.intent,
           date: formData.date?.format('YYYY-MM-DD'),
           scrapCode: formData.scrapCode,
           scrapName: formData.scrapName,
@@ -284,16 +291,19 @@ export function AddOutScrapDialog({
           registrationDate: formData.registrationDate?.format('YYYY-MM-DD') || undefined,
           incomingPpkekNumbers: formData.incomingPpkekNumbers.length > 0 ? formData.incomingPpkekNumbers : undefined,
           customsDocumentType: formData.customsDocumentType,
-          transactionNumber: formData.transactionNumber || undefined,
         }),
       });
 
       if (!response.ok) {
         const error = await response.json();
+        for (const issue of error.errors ?? []) {
+          if (issue.field) setErrors(previous => ({ ...previous, [issue.field]: issue.message }));
+        }
         throw new Error(error.message || 'Failed to submit entry');
       }
 
-      toast.success('Outgoing scrap transaction added successfully');
+      const saved = await response.json();
+      toast.success(`Scrap transaction ${saved.data.documentNumber} added successfully`);
       resetForm();
       onSuccess();
       onClose();
@@ -301,6 +311,7 @@ export function AddOutScrapDialog({
       console.error('Error submitting form:', error);
       toast.error(error instanceof Error ? error.message : 'Failed to submit entry');
     } finally {
+      submitting.current = false;
       setLoading(false);
     }
   };
@@ -321,13 +332,13 @@ export function AddOutScrapDialog({
       registrationDate: null,
       incomingPpkekNumbers: [],
       customsDocumentType: 'BC25',
-      transactionNumber: '',
     });
     setErrors({});
     setStockCheckResult(null);
   };
 
   const handleClose = () => {
+    if (submitting.current) return;
     resetForm();
     onClose();
   };
@@ -429,16 +440,18 @@ export function AddOutScrapDialog({
                   ))}
                 </TextField>
 
-                <TextField
-                  fullWidth
-                  label="Transaction Number"
-                  value={formData.transactionNumber}
-                  onChange={(e) => {
-                    setFormData((prev) => ({ ...prev, transactionNumber: e.target.value }));
-                  }}
-                  placeholder="Leave empty to auto-generate"
-                  helperText="Optional: Custom transaction number (will replace auto-generated number)"
-                />
+            <TextField
+              fullWidth
+              label="Document Number"
+              value={number.value}
+              disabled={loading}
+              onChange={event => {
+                number.change(event.target.value);
+                setErrors(previous => ({ ...previous, transactionNumber: undefined }));
+              }}
+              error={!!errors.transactionNumber}
+              helperText={errors.transactionNumber || (number.pending ? 'Loading suggestion...' : number.previewError || 'Editable suggestion. Automatic numbers are allocated when saving.')}
+            />
 
                 <TextField
                   fullWidth
@@ -676,7 +689,7 @@ export function AddOutScrapDialog({
           variant="contained"
           color="error"
           startIcon={loading ? <CircularProgress size={20} /> : <Save />}
-          disabled={!isFormValid || loading}
+          disabled={!isFormValid || loading || number.pending}
           sx={{
             textTransform: 'none',
             borderRadius: 2,

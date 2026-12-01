@@ -1,3 +1,4 @@
+import { selectScrapDocumentNumber, scrapNumberError } from '@/lib/scrap-document-number';
 import { NextResponse } from 'next/server';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
@@ -11,6 +12,7 @@ import { SCRAP_CUSTOMS_TYPES } from '@/lib/validators/constants/customs-document
 import { acquireScrapInswLock, assertScrapMutable, ScrapInswLockedError } from '@/lib/scrap-insw-finalization';
 
 class PairIntegrityError extends Error {}
+class ScrapRegistrationNumberError extends Error {}
 class InsufficientScrapStockError extends Error {
   constructor(public readonly stockCheck: StockCheckResult) {
     super('INSUFFICIENT_SCRAP_STOCK');
@@ -256,8 +258,9 @@ export async function PUT(request: Request, { params }: RouteContext) {
           if (!header) throw new PairIntegrityError('Scrap transaction not found');
           await acquireScrapInswLock(tx, companyCode, header.id);
           await assertScrapMutable(tx, companyCode, header.id, 'IN');
+          const documentNumber = await selectScrapDocumentNumber(tx, companyCode, 'IN', header.transaction_date, body.transactionNumber, undefined, { scrapId: header.id, current: header.document_number });
           await tx.scrap_transactions.update({ where: { id: header.id }, data: {
-            document_number: body.transactionNumber || header.document_number,
+            document_number: documentNumber,
             ppkek_number: body.ppkekNumber || null,
             customs_registration_date: body.registrationDate ? new Date(body.registrationDate) : null,
             // Manual Scrap IN has no customs document type or recipient.
@@ -269,9 +272,12 @@ export async function PUT(request: Request, { params }: RouteContext) {
           const pair = await loadOutgoingPair(tx, companyCode, parsedId.headerId, parsedId.itemId);
           await acquireScrapInswLock(tx, companyCode, pair.scrap.id);
           await assertScrapMutable(tx, companyCode, pair.scrap.id, 'OUT');
-          const documentNumber = body.transactionNumber || pair.outgoing.outgoing_evidence_number;
+          if (typeof body.ppkekNumber !== 'string' || !body.ppkekNumber.trim()) {
+            throw new ScrapRegistrationNumberError('Registration Number is required for Scrap OUT');
+          }
+          const documentNumber = await selectScrapDocumentNumber(tx, companyCode, 'OUT', pair.scrap.transaction_date, body.transactionNumber, undefined, { scrapId: pair.scrap.id, outgoingId: pair.outgoing.id, current: pair.scrap.document_number });
           const shared = {
-            ppkek_number: body.ppkekNumber || null,
+            ppkek_number: body.ppkekNumber,
             customs_registration_date: body.registrationDate ? new Date(body.registrationDate) : null,
             customs_document_type: body.customsDocumentType || null,
             recipient_name: body.recipientName || '',
@@ -356,6 +362,11 @@ export async function PUT(request: Request, { params }: RouteContext) {
       status: 'success', metadata: { transactionId: rawId, companyCode } });
     return NextResponse.json({ success: true, message: 'Transaction line updated successfully' });
   } catch (error) {
+    if (error instanceof ScrapRegistrationNumberError) {
+      return NextResponse.json({ message: error.message, errors: [{ field: 'ppkekNumber', message: error.message }] }, { status: 400 });
+    }
+    const numberError = scrapNumberError(error);
+    if (numberError) return NextResponse.json(numberError.body, { status: numberError.status });
     if (error instanceof ScrapInswLockedError) {
       return NextResponse.json({ message: error.message, status: error.status, code: 'SCRAP_INSW_LOCKED' }, { status: 409 });
     }

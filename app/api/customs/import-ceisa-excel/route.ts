@@ -1,3 +1,4 @@
+import { normalizeDocumentNumber, selectScrapDocumentNumber, ScrapDocumentNumberError, scrapNumberError } from '@/lib/scrap-document-number';
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { checkAuth } from '@/lib/api-auth';
@@ -479,6 +480,9 @@ export async function POST(request: Request) {
   } catch (error: any) {
     console.error('[API Error] Failed to import Ceisa Excel:', error);
 
+    const numberError = scrapNumberError(error);
+    if (numberError) return NextResponse.json(numberError.body, { status: numberError.status });
+
     if (error instanceof CeisaValidationError) {
       return NextResponse.json({ message: error.message, errors: error.message.split('; ') }, { status: 400 });
     }
@@ -495,13 +499,6 @@ export async function POST(request: Request) {
       return NextResponse.json(
         { message: 'Foreign key constraint failed', error: error.message },
         { status: 400 }
-      );
-    }
-
-    if (error.code === 'P2034') {
-      return NextResponse.json(
-        { message: 'Transaction conflict detected. Please retry.', error: error.message },
-        { status: 409 }
       );
     }
 
@@ -597,6 +594,22 @@ async function importScrapTransactions(
         items: importedItems,
       };
     } else {
+      // One source document per file, with all BARANG lines below one paired header.
+      // Preserve source text; reject values that would otherwise trim or allocate.
+      const sourceNumber = normalizeDocumentNumber(data.docNumber, 'OUT');
+      if (!sourceNumber || sourceNumber !== data.docNumber) {
+        throw new ScrapDocumentNumberError('Document Number must be non-blank and have no leading or trailing whitespace. Correct the source spreadsheet and import again.');
+      }
+      try {
+        // Same predicates as manual create/edit, inside the paired-write Serializable boundary.
+        await selectScrapDocumentNumber(tx, companyCode, 'OUT', docDate, sourceNumber, 'manual');
+      } catch (error) {
+        if (error instanceof ScrapDocumentNumberError && error.status === 409) {
+          throw new ScrapDocumentNumberError(`Document Number "${sourceNumber}" already exists for your company, OUT, transaction date ${docDate.toISOString().slice(0, 10)}. Check the source document number/date before importing again.`, 409);
+        }
+        throw error;
+      }
+
       // Aggregate items by itemCode to handle multiple rows with same item code
       const aggregatedItems = aggregateScrapItemsByStockIdentity(data.items);
 

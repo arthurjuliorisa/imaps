@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Dialog,
   DialogTitle,
@@ -23,6 +23,8 @@ import { AdapterDayjs } from '@mui/x-date-pickers/AdapterDayjs';
 import dayjs, { Dayjs } from 'dayjs';
 import { Save, Close } from '@mui/icons-material';
 import { useToast } from '@/app/components/ToastProvider';
+
+import { useScrapDocumentNumber } from '@/lib/use-scrap-document-number';
 
 interface ScrapItem {
   id: number;
@@ -75,7 +77,9 @@ export function AddInScrapDialog({
     remarks: '',
   });
 
-  const [errors, setErrors] = useState<Partial<Record<keyof FormData, string>>>({});
+  const number = useScrapDocumentNumber(open, 'IN', formData.date?.isValid() ? formData.date.format('YYYY-MM-DD') : undefined);
+  const submitting = useRef(false);
+  const [errors, setErrors] = useState<Partial<Record<keyof FormData | 'transactionNumber', string>>>({});
 
   // Fetch scrap items from master
   useEffect(() => {
@@ -102,7 +106,8 @@ export function AddInScrapDialog({
   };
 
   const validateForm = (): boolean => {
-    const newErrors: Partial<Record<keyof FormData, string>> = {};
+    const newErrors: Partial<Record<keyof FormData | 'transactionNumber', string>> = {};
+    if (Array.from(number.value.trim()).length > 100) newErrors.transactionNumber = 'Document Number cannot exceed 100 characters';
 
     if (!formData.date) {
       newErrors.date = 'Date is required';
@@ -154,11 +159,13 @@ export function AddInScrapDialog({
   };
 
   const handleSubmit = async () => {
+    if (submitting.current || number.pending) return;
     if (!validateForm()) {
       toast.error('Please fix validation errors');
       return;
     }
 
+    submitting.current = true;
     setLoading(true);
     try {
       const response = await fetch('/api/customs/scrap-transactions/in', {
@@ -167,6 +174,8 @@ export function AddInScrapDialog({
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
+          transactionNumber: number.value,
+          documentNumberIntent: number.intent,
           date: formData.date?.format('YYYY-MM-DD'),
           scrapCode: formData.scrapCode,
           scrapName: formData.scrapName,
@@ -180,10 +189,14 @@ export function AddInScrapDialog({
 
       if (!response.ok) {
         const error = await response.json();
+        for (const issue of error.errors ?? []) {
+          if (issue.field) setErrors(previous => ({ ...previous, [issue.field]: issue.message }));
+        }
         throw new Error(error.message || 'Failed to submit entry');
       }
 
-      toast.success('Incoming scrap transaction added successfully');
+      const saved = await response.json();
+      toast.success(`Scrap transaction ${saved.data.documentNumber} added successfully`);
       resetForm();
       onSuccess();
       onClose();
@@ -191,6 +204,7 @@ export function AddInScrapDialog({
       console.error('Error submitting form:', error);
       toast.error(error instanceof Error ? error.message : 'Failed to submit entry');
     } finally {
+      submitting.current = false;
       setLoading(false);
     }
   };
@@ -211,6 +225,7 @@ export function AddInScrapDialog({
   };
 
   const handleClose = () => {
+    if (submitting.current) return;
     resetForm();
     onClose();
   };
@@ -273,6 +288,19 @@ export function AddInScrapDialog({
                   helperText: errors.date,
                 },
               }}
+            />
+
+            <TextField
+              fullWidth
+              label="Document Number"
+              value={number.value}
+              disabled={loading}
+              onChange={event => {
+                number.change(event.target.value);
+                setErrors(previous => ({ ...previous, transactionNumber: undefined }));
+              }}
+              error={!!errors.transactionNumber}
+              helperText={errors.transactionNumber || (number.pending ? 'Loading suggestion...' : number.previewError || 'Editable suggestion. Automatic numbers are allocated when saving.')}
             />
 
             <Autocomplete
@@ -427,7 +455,7 @@ export function AddInScrapDialog({
           variant="contained"
           color="success"
           startIcon={loading ? <CircularProgress size={20} /> : <Save />}
-          disabled={!isFormValid || loading}
+          disabled={!isFormValid || loading || number.pending}
           sx={{
             textTransform: 'none',
             borderRadius: 2,

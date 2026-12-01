@@ -1,3 +1,4 @@
+import { scrapNumberMaxima, allocateScrapImportNumbers, scrapNumberError } from '@/lib/scrap-document-number';
 import { NextRequest, NextResponse } from 'next/server';
 import { checkAuth } from '@/lib/api-auth';
 import { prisma } from '@/lib/prisma';
@@ -304,12 +305,14 @@ export async function POST(request: NextRequest) {
       importedItems = await prisma.$transaction(async (tx) => {
         const now = new Date();
 
+        const maxima = await scrapNumberMaxima(tx, companyCode, 'IN', items.map(item => new Date(item.date)));
+
+        const documentNumbers = allocateScrapImportNumbers(companyCode, items.map(item => new Date(item.date)), maxima);
+
         // Prepare transaction headers
         const transactionHeaders = items.map((item, index) => {
-          const timestamp = Date.now() + index;
-          const random = Math.floor(Math.random() * 10000).toString().padStart(4, '0');
-          const documentNumber = `SCRAP-IN-${timestamp}-${random}`;
           const date = new Date(item.date);
+          const documentNumber = documentNumbers[index];
 
           return {
             company_code: companyCode,
@@ -325,45 +328,21 @@ export async function POST(request: NextRequest) {
           };
         });
 
-        // Create all transaction headers using createMany
-        try {
-          await tx.scrap_transactions.createMany({
-            data: transactionHeaders.map(({ _documentNumber, _date, _item, ...header }) => header),
-          });
-        } catch (error) {
-          console.error('Error creating scrap transactions:', error);
-          throw new Error('Failed to create scrap transaction records. Please check your data and try again.');
-        }
-
-        // Get created transactions to get their IDs
-        let createdTransactions;
-        try {
-          createdTransactions = await tx.scrap_transactions.findMany({
-            where: {
-              company_code: companyCode,
-              document_number: {
-                in: transactionHeaders.map(h => h.document_number),
-              },
-            },
-            orderBy: { id: 'asc' },
-          });
-        } catch (error) {
-          console.error('Error fetching created transactions:', error);
-          throw new Error('Failed to retrieve created transactions. Please try again.');
-        }
-
-        if (createdTransactions.length === 0) {
-          throw new Error('No transactions were created. Please check your data and try again.');
-        }
+        // Return only this insert's IDs; map by generated identity, never return order.
+        const createdTransactions = await tx.scrap_transactions.createManyAndReturn({
+          data: transactionHeaders.map(({ _documentNumber, _date, _item, ...header }) => header),
+          select: { id: true, document_number: true, transaction_date: true },
+        });
+        const idsByIdentity = new Map(createdTransactions.map(header => [`${header.transaction_date.toISOString().slice(0, 10)}|${header.document_number}`, header.id]));
 
         // Create transaction items using createMany
         const transactionItems = transactionHeaders.map((header, index) => {
-          const transaction = createdTransactions[index];
-          if (!transaction) {
+          const transactionId = idsByIdentity.get(`${header._date.toISOString().slice(0, 10)}|${header.document_number}`);
+          if (!transactionId) {
             throw new Error(`Transaction record not found for item ${index + 1}. Please try again.`);
           }
           return {
-            scrap_transaction_id: transaction.id,
+            scrap_transaction_id: transactionId,
             scrap_transaction_company: companyCode,
             scrap_transaction_date: header._date,
             item_type: 'SCRAP',
@@ -383,7 +362,7 @@ export async function POST(request: NextRequest) {
           });
         } catch (error) {
           console.error('Error creating scrap transaction items:', error);
-          throw new Error('Failed to create transaction items. Please check your data and try again.');
+          throw error;
         }
 
         // Collect unique items for snapshot calculation
@@ -416,6 +395,8 @@ export async function POST(request: NextRequest) {
         timeout: 30000,
       });
     } catch (error) {
+      const numberError = scrapNumberError(error);
+      if (numberError) return NextResponse.json(numberError.body, { status: numberError.status });
       console.error('Transaction error:', error);
       const errorMessage = error instanceof Error ? error.message : 'Failed to process import transaction';
       return NextResponse.json(

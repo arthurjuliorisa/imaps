@@ -1,3 +1,4 @@
+import { selectScrapDocumentNumber, scrapNumberError } from '@/lib/scrap-document-number';
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { checkAuth } from '@/lib/api-auth';
@@ -47,6 +48,7 @@ const OutgoingScrapSchema = z.object({
   }),
   customsDocumentType: z.enum(SCRAP_CUSTOMS_TYPES),
   transactionNumber: z.string().optional().nullable(),
+  documentNumberIntent: z.enum(['automatic', 'manual']).optional(),
   incomingPpkekNumbers: z.array(z.string()).optional().nullable(),
 });
 
@@ -202,13 +204,8 @@ export async function POST(request: Request) {
         throw new InsufficientScrapStockError(stockCheck);
       }
 
-      // 1. Generate WMS ID and document number
-      const wmsId = transactionNumber || generateWmsId();
-      const documentNumber = transactionNumber || (() => {
-        const timestamp = Date.now();
-        const random = Math.floor(Math.random() * 10000).toString().padStart(4, '0');
-        return `SCRAP-OUT-${timestamp}-${random}`;
-      })();
+      const wmsId = generateWmsId();
+      const documentNumber = await selectScrapDocumentNumber(tx, companyCode, 'OUT', date, transactionNumber, validatedData.documentNumberIntent);
 
       // 2. Create scrap_transactions header record
       const scrapTransaction = await tx.scrap_transactions.create({
@@ -411,6 +408,8 @@ export async function POST(request: Request) {
     );
 
   } catch (error: any) {
+    const numberError = scrapNumberError(error);
+    if (numberError) return NextResponse.json(numberError.body, { status: numberError.status });
     console.error('[API Error] Failed to create outgoing scrap transaction:', error);
 
     if (error instanceof ScrapInputValidationError) {

@@ -1,3 +1,4 @@
+import { selectScrapDocumentNumber, scrapNumberError } from '@/lib/scrap-document-number';
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { checkAuth } from '@/lib/api-auth';
@@ -17,6 +18,8 @@ class ScrapInputValidationError extends Error {}
  * Zod schema for incoming scrap transaction validation
  */
 const IncomingScrapSchema = z.object({
+  transactionNumber: z.string().optional().nullable(),
+  documentNumberIntent: z.enum(['automatic', 'manual']).optional(),
   date: z.string().or(z.date()).transform((val, ctx) => {
     const parsed = normalizeScrapDate(val);
     if (!parsed) {
@@ -133,10 +136,7 @@ export async function POST(request: Request) {
       const identityErrors = validateScrapMasterIdentity(master ?? undefined, { scrapCode, scrapName, uom });
       if (identityErrors.length > 0) throw new ScrapInputValidationError(identityErrors.join('; '));
 
-      // 1. Generate document number (using wms_id format for consistency)
-      const timestamp = Date.now();
-      const random = Math.floor(Math.random() * 10000).toString().padStart(4, '0');
-      const documentNumber = `SCRAP-IN-${timestamp}-${random}`;
+      const documentNumber = await selectScrapDocumentNumber(tx, companyCode, 'IN', date, validatedData.transactionNumber, validatedData.documentNumberIntent);
 
       // 2. Create scrap_transactions header record
       const scrapTransaction = await tx.scrap_transactions.create({
@@ -271,6 +271,8 @@ export async function POST(request: Request) {
     );
 
   } catch (error: any) {
+    const numberError = scrapNumberError(error);
+    if (numberError) return NextResponse.json(numberError.body, { status: numberError.status });
     console.error('[API Error] Failed to create incoming scrap transaction:', error);
 
     if (error instanceof ScrapInputValidationError) {
