@@ -1,3 +1,4 @@
+import { reservedReference } from '@/lib/capital-goods-incoming/namespace';
 import { IncomingGoodsRepository } from '../repositories/incoming-goods.repository';
 import type { IncomingGoodsCreateResult } from '../repositories/incoming-goods.repository';
 import type { PrismaClient } from '@prisma/client';
@@ -78,6 +79,11 @@ export class IncomingGoodsService {
             message: 'Validation passed but data is undefined'
           }] 
         };
+      }
+
+      if (reservedReference(data.wms_id)) {
+        return { success: false, errors: [{ location: 'header', field: 'wms_id', code: 'RESERVED_FI_NAMESPACE',
+          message: 'FI- references are reserved for local Capital Goods Incoming; historical recovery requires reconciliation evidence' }] };
       }
 
       requestLogger.info('Validation passed', {

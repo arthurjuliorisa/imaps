@@ -1,3 +1,4 @@
+import { assertHistoricalReplay, reservedReference } from '@/lib/capital-goods-incoming/namespace';
 import { captureCompletedWmsSource } from '@/lib/insw-worker/completed-source-capture';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db/prisma';
@@ -182,6 +183,7 @@ export async function validateWmsRetryPayload(
       }
 
       assertPayloadIdentity(validation.data, expected);
+      await assertHistoricalReplay(prisma, validation.data);
       const errors = [
         ...validateIncomingGoodsDates(validation.data),
         ...checkIncomingGoodsDuplicates(validation.data),
@@ -303,6 +305,7 @@ export async function reprocessWmsPayload(
 ): Promise<{ itemCount: number; message: string }> {
   switch (transactionType) {
     case 'incoming_goods': {
+      await assertHistoricalReplay(prisma, payload);
       const result = await new IncomingGoodsRepository().createOrUpdate(payload as any);
       return {
         itemCount: result.items_count,
@@ -375,6 +378,7 @@ export async function findPersistedWmsTransaction(
     throw new Error('local_exists_check: retry payload does not contain a resolvable company_code and wms_id');
   }
 
+  if (transactionType === 'incoming_goods') await assertHistoricalReplay(prisma, payload);
   if (transactionType === 'wip_balance') return null;
 
   const dateValue = transactionType === 'incoming_goods'
@@ -446,6 +450,14 @@ export async function continueWmsRetryToInsw(
   transactionType: RetryableWmsTransactionType,
   transaction: PersistedWmsTransaction
 ): Promise<WmsRetryInswResult> {
+  let historicalIncomingSource: { incoming_date: Date } | undefined;
+  if (transactionType === 'incoming_goods' && reservedReference(transaction.wmsId)) {
+    const rows = await prisma.incoming_goods.findMany({ where: { company_code: transaction.companyCode,
+      id: transaction.id, wms_id: transaction.wmsId, deleted_at: null }, take: 2 });
+    if (rows.length !== 1) throw new Error('FI_HISTORY_SOURCE_AMBIGUOUS');
+    await assertHistoricalReplay(prisma, rows[0], 'SOURCE');
+    historicalIncomingSource = rows[0];
+  }
   const inswTransactionType = inswTransactionTypes[transactionType];
   if (!inswTransactionType) {
     return { attempted: false, status: 'not_applicable', message: 'This WMS transaction type does not auto-transmit to INSW' };
@@ -475,7 +487,7 @@ export async function continueWmsRetryToInsw(
   }
 
   if (transactionType === 'incoming_goods') {
-    const source = await prisma.incoming_goods.findUniqueOrThrow({ where: { id: transaction.id } });
+    const source = historicalIncomingSource ?? await prisma.incoming_goods.findUniqueOrThrow({ where: { id: transaction.id } });
     const result = await captureCompletedWmsSource(prisma, { operation: 'INCOMING', sourceId: transaction.id,
       companyCode: transaction.companyCode, businessDate: source.incoming_date.toISOString().slice(0, 10),
       revision: 'ACCEPTED_WMS_ID', requestedBy: 'WMS_INCOMING_REPROCESS', completion: 'EXISTING_BUSINESS_COMPLETION_RESOLVED' });

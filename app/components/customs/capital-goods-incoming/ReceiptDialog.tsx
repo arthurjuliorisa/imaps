@@ -1,0 +1,91 @@
+'use client';
+import { useEffect, useState } from 'react';
+import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, Stack, TextField, Typography } from '@mui/material';
+import { useToast } from '@/app/components/ToastProvider';
+import type { ReceiptDTO } from '@/lib/capital-goods-incoming/contracts';
+import { INCOMING_CUSTOMS_TYPES } from '@/lib/validators/constants/customs-document-types';
+const line = () => ({ item_type: 'HIBE-M', item_code: '', item_name: '', hs_code: '', uom: '', qty: '', currency: 'IDR', amount: '' });
+const initial = () => ({ wms_id: '', incoming_date: new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Jakarta' }).format(new Date()), owner: '',
+  customs_document_type: 'N', ppkek_number: 'N', customs_registration_date: 'N', incoming_evidence_number: '', invoice_number: '', invoice_date: '', shipper_name: '', items: [line()] });
+export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boolean; onClose: () => void; onSuccess: () => void; receipt?: ReceiptDTO }) {
+  const toast = useToast(); const [value, setValue] = useState(initial); const [busy, setBusy] = useState(false); const [error, setError] = useState('');
+  useEffect(() => {
+    if (!open) return;
+    setError('');
+    if (receipt) {
+      const r = receipt.receipt;
+      setValue({ ...r, owner: String(r.owner), customs_document_type: r.is_non_facility ? 'N' : r.customs_document_type ?? '',
+        customs_registration_date: r.is_non_facility ? 'N' : r.customs_registration_date ?? '', invoice_number: r.invoice_number ?? '', invoice_date: r.invoice_date ?? '',
+        items: r.items.map(i => ({ ...i, hs_code: i.hs_code ?? '' })) });
+    } else setValue(initial());
+  }, [open, receipt]);
+  const preview = async () => {
+    setBusy(true); setError('');
+    try {
+      const response = await fetch('/api/customs/capital-goods-incoming/preview-reference', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dates: [value.incoming_date] }) });
+      const result = await response.json(); if (!response.ok) throw new Error(result.code || 'Reference preview failed');
+      setValue(v => ({ ...v, wms_id: result.references[0] }));
+    } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+  };
+  const save = async () => {
+    setBusy(true); setError('');
+    try {
+      const payload = { wms_id: value.wms_id, incoming_date: value.incoming_date, owner: Number(value.owner), customs_document_type: value.customs_document_type,
+        ppkek_number: value.ppkek_number, customs_registration_date: value.customs_registration_date, incoming_evidence_number: value.incoming_evidence_number,
+        invoice_number: value.invoice_number || null, invoice_date: value.invoice_date || null, shipper_name: value.shipper_name,
+        items: value.items.map(i => ({ ...i, hs_code: i.hs_code || null })) };
+      const response = await fetch(receipt ? `/api/customs/capital-goods-incoming/${receipt.id}` : '/api/customs/capital-goods-incoming', {
+        method: receipt ? 'PATCH' : 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(receipt ? { incoming_date: receipt.date, reference: receipt.reference, version: receipt.version, receipt: payload } : payload) });
+      const result = await response.json(); if (!response.ok) throw new Error(result.code || 'Save failed');
+      toast.success(`${value.wms_id}: saved. Check stock status before Send.`); onSuccess(); onClose();
+    } catch (e) { setError((e as Error).message); toast.error((e as Error).message); } finally { setBusy(false); }
+  };
+  const field = (key: keyof Omit<typeof value, 'items'>, label: string, immutable = false) => <TextField key={key} size="small" label={label} value={value[key]} disabled={busy || !!receipt && immutable}
+    onChange={e => setValue(v => ({ ...v, [key]: e.target.value, ...(key === 'incoming_date' ? { wms_id: '' } : {}) }))} />;
+  return <Dialog open={open} onClose={busy ? undefined : onClose} maxWidth="lg" fullWidth>
+    <DialogTitle>{receipt ? 'Edit Capital Goods IN' : 'Add Capital Goods IN'}</DialogTitle>
+    <DialogContent><Stack spacing={2} sx={{ pt: 1, textAlign: 'left' }}>
+      {error && <Alert severity="error">{error}</Alert>}
+      <Alert severity="info">Save commits the receipt with separate stock processing. INSW requires an explicit Send. Reference and date stay fixed after Save.</Alert>
+      <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 2 }}>
+        {field('incoming_date', 'Incoming date (YYYY-MM-DD)', true)}
+        <TextField size="small" label="Reviewed FI reference" value={value.wms_id} slotProps={{ input: { readOnly: true } }} />
+        {!receipt && <Button onClick={preview} disabled={busy}>Preview reference</Button>}
+        {field('owner', 'Owner company code')}{field('incoming_evidence_number', 'Evidence number')}{field('shipper_name', 'Supplier')}
+        <TextField size="small" select label="Customs type" value={value.customs_document_type} disabled={busy || !!receipt}
+          onChange={e => setValue(v => ({ ...v, customs_document_type: e.target.value, ...(e.target.value === 'N' ? { ppkek_number: 'N', customs_registration_date: 'N' } : { ppkek_number: '', customs_registration_date: '' }) }))}>
+          <MenuItem value="N">N — Non facility</MenuItem>{INCOMING_CUSTOMS_TYPES.map(t => <MenuItem key={t} value={t}>{t}</MenuItem>)}
+        </TextField>
+        {field('ppkek_number', 'PPKEK / N', true)}{field('customs_registration_date', 'Registration date / N', true)}
+        {field('invoice_number', 'Invoice number (optional pair)')}{field('invoice_date', 'Invoice date (YYYY-MM-DD)')}
+      </Box>
+      {value.items.map((item, index) => <Box key={index} sx={{ border: 1, borderColor: 'divider', borderRadius: 1, p: 2 }}>
+        <Typography variant="subtitle2" sx={{ mb: 1 }}>Item {index + 1}</Typography>
+        <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 1 }}>
+          {Object.keys(line()).map(k => { const key = k as keyof typeof item;
+            const immutable = !!receipt && 'id' in item && ['item_type','item_code','uom'].includes(k);
+            return <TextField key={k} size="small" label={k.replaceAll('_', ' ')} value={item[key]} disabled={busy || immutable}
+              onChange={e => setValue(v => ({ ...v, items: v.items.map((i, n) => n === index ? { ...i, [key]: e.target.value } : i) }))} />;
+          })}
+        </Box>
+      </Box>)}
+      <Button onClick={() => setValue(v => ({ ...v, items: [...v.items, line()] }))} disabled={busy || value.items.length >= 1000}>Add item</Button>
+    </Stack></DialogContent>
+    <DialogActions><Button onClick={onClose} disabled={busy}>Cancel</Button><Button variant="contained" onClick={save} disabled={busy || !value.wms_id}>{busy ? 'Saving…' : 'Save receipt'}</Button></DialogActions>
+  </Dialog>;
+}
+
+export function ReceiptDetails({ receipt: r }: { receipt: Omit<import('@/lib/capital-goods-incoming/contracts').ReceiptInput, 'is_non_facility'> & { is_non_facility?: boolean } }) {
+  const fields = [ ['Reference', r.wms_id], ['Incoming date', r.incoming_date], ['Owner', r.owner], ['Evidence', r.incoming_evidence_number],
+    ['Supplier', r.shipper_name], ['Customs type', r.is_non_facility ? 'N (Non facility)' : r.customs_document_type ?? '—'], ['PPKEK', r.ppkek_number],
+    ['Registration date', r.customs_registration_date ?? '—'], ['Invoice', r.invoice_number ?? '—'], ['Invoice date', r.invoice_date ?? '—'] ];
+  return <Stack spacing={2} sx={{ textAlign: 'left', overflowX: 'auto' }}>
+    <Box component="dl" sx={{ display: 'grid', gridTemplateColumns: '150px 1fr', gap: 1, m: 0 }}>
+      {fields.map(([label, value]) => <Box key={String(label)} sx={{ display: 'contents' }}><Typography component="dt" variant="body2" color="text.secondary">{label}</Typography><Typography component="dd" variant="body2" sx={{ m: 0, overflowWrap: 'anywhere' }}>{value}</Typography></Box>)}
+    </Box>
+    <table style={{ textAlign: 'left', borderCollapse: 'collapse', fontSize: 13 }}><thead><tr>{['Type','Code','Name','HS','UOM','Quantity','Currency','Amount'].map(h => <th key={h} style={{ padding: 6, textAlign: 'left' }}>{h}</th>)}</tr></thead>
+      <tbody>{r.items.map((i, n) => <tr key={i.id ?? n}>{[i.item_type,i.item_code,i.item_name,i.hs_code ?? '—',i.uom,i.qty,i.currency,i.amount].map((v, j) => <td key={j} style={{ padding: 6, textAlign: 'left', borderTop: '1px solid #ddd' }}>{v}</td>)}</tr>)}</tbody>
+    </table>
+  </Stack>;
+}

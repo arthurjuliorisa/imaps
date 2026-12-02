@@ -1,0 +1,138 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { Prisma } from '@prisma/client';
+import { validateReceipt, decimal, editableInput, realDate } from '../lib/capital-goods-incoming/validation';
+import { saveReceipts, assertEdit, equalReceipt, submitReceipt, editReceipt } from '../lib/capital-goods-incoming/lifecycle';
+import { stockKeys, recoverStock } from '../lib/capital-goods-incoming/stock';
+import { readOwned, sourceInput, type Owned } from '../lib/capital-goods-incoming/repository';
+import { project, statusBatch } from '../lib/capital-goods-incoming/status';
+import type { Actor } from '../lib/capital-goods-incoming/contracts';
+process.env.CG_IN_CUTOVER_VERIFIED = 'guards-drained-history-acl-uat'; process.env.CG_IN_ENABLED_COMPANIES = '1310,1370,1380';
+const actor: Actor = { company: 1370, user: 'offline', grants: { canView: true, canCreate: true, canEdit: true } };
+const raw = (count = 1) => ({ wms_id: 'FI-1370-261202-001', incoming_date: '2026-12-02', owner: 1380,
+  customs_document_type: 'N', ppkek_number: 'N', customs_registration_date: 'N', incoming_evidence_number: 'EV', invoice_number: null, invoice_date: null, shipper_name: 'Supplier',
+  items: Array.from({ length: count }, (_, n) => ({ item_type: 'HIBE-M', item_code: `ITEM-${n}`, item_name: 'Machine', hs_code: null, uom: 'PCS', qty: '1.000', currency: 'IDR', amount: '0.0000' })) });
+function createDB(collision = false) {
+  const state = { headers: [] as any[], items: [] as any[], controls: 0 }; let queries = 0; let rejectOwner = false;
+  const counted = (f: (...args: any[]) => any) => async (...args: any[]) => { queries++; return f(...args); };
+  const tx = {
+    $queryRaw: counted((q: any) => q.sql?.includes('stock_daily_snapshot') ? [] : [{ conflict: false }]), $executeRaw: counted(() => { if (collision) throw Object.assign(Error('control unique collision'), { code: 'P2002' }); state.controls++; return 1; }),
+    companies: { findMany: counted(() => (rejectOwner ? [1370] : [1370,1380]).map(code => ({ code }))) },
+    item_types: { findMany: counted(() => [{ item_type_code: 'HIBE-M' }]) },
+    insw_uom_mapping: { findMany: counted(() => [{ wms_uom: 'PCS' }]) }, stock_daily_snapshot: { findMany: counted(() => []) },
+    incoming_goods: { createManyAndReturn: counted(({ data }) => { const rows = data.map((h: any, n: number) => ({ ...h, id: state.headers.length + n + 1 })); state.headers.push(...rows); return rows; }) },
+    incoming_good_items: { createMany: counted(({ data }) => { assert.ok(data.length <= 100); state.items.push(...data); return { count: data.length }; }) },
+  };
+  const db = { $transaction: async (fn: (tx: unknown) => Promise<unknown>) => { const prior = { headers: [...state.headers], items: [...state.items], controls: state.controls }; try { return await fn(tx); } catch (e) { Object.assign(state, prior); throw e; } } };
+  return { db: db as never, state, queries: () => queries, inactiveOwner: () => { rejectOwner = true; } };
+}
+test('exact decimal strings and real dates reject rounding, exponent, future and partial markers', () => {
+  assert.equal(decimal('999999999999.999',15,3,true),'999999999999.999'); assert.equal(decimal('0.0000',18,4,false),'0');
+  for (const v of ['1.0001','1e2','-1','0','1000000000000','01']) assert.throws(() => decimal(v,15,3,true));
+  assert.equal(realDate('2026-02-30'), false);
+  assert.throws(() => validateReceipt({ ...raw(), incoming_date:'2099-12-02' },1370));
+  assert.throws(() => validateReceipt({ ...raw(), ppkek_number:'PP' },1370));
+  assert.throws(() => validateReceipt({ ...raw(), invoice_number:'INV' },1370));
+  const v = validateReceipt(raw(),1370); assert.equal(v.customs_document_type,null); assert.equal(v.customs_registration_date,null); assert.equal(v.is_non_facility,true);
+});
+test('free movement retained for receiving SEZ and rejected for BZ', () => {
+  const v = { ...raw(), customs_document_type:'free_movement-IN', ppkek_number:'PP', customs_registration_date:'2026-12-01' };
+  assert.equal(validateReceipt(v,1370).customs_document_type,'free_movement-IN');
+  assert.throws(() => validateReceipt({ ...v, wms_id:'FI-1310-261202-001' },1310));
+});
+for (const count of [1,100,1000]) test(`atomic source/control inserts: ${count} items; fixed batched query cost`, async () => {
+  const h = createDB(); const scopes = await saveReceipts(h.db,actor,[raw(count)]);
+  assert.equal(scopes.length,1); assert.equal(h.state.headers.length,1); assert.equal(h.state.items.length,count); assert.equal(h.state.controls,1);
+  assert.equal(h.queries(),8 + Math.ceil(count/100));
+  console.log(`OFFLINE_QUERY_COUNT items=${count} groups=1 queries=${h.queries()}`);
+});
+test('100 receipt groups and 1000 items use the same batch cost', async () => {
+  const h = createDB(); const values = Array.from({ length:100 },(_, n) => ({ ...raw(10),wms_id:`FI-1370-261202-${String(n+1).padStart(3,'0')}` }));
+  await saveReceipts(h.db,actor,values); assert.equal(h.state.headers.length,100); assert.equal(h.state.items.length,1000); assert.equal(h.queries(),18);
+  console.log(`OFFLINE_QUERY_COUNT items=1000 groups=100 queries=${h.queries()}`);
+});
+test('control uniqueness failure rolls back complete source transaction and never changes reviewed ID', async () => {
+  const h = createDB(true); const v = raw(); await assert.rejects(saveReceipts(h.db,actor,[v]));
+  assert.equal(h.state.headers.length,0); assert.equal(h.state.items.length,0); assert.equal(v.wms_id,'FI-1370-261202-001');
+});
+test('owner activity is checked independently and no source is written on rejection', async () => {
+  const h = createDB(); h.inactiveOwner(); await assert.rejects(saveReceipts(h.db,actor,[raw()])); assert.equal(h.state.headers.length,0);
+});
+test('limited edit supports stable IDs/increase/additions; denies every identity/removal/customs transition', () => {
+  const before = validateReceipt(raw(),1370); before.items[0].id=10;
+  const next = structuredClone(before); next.items[0].qty='2'; next.items[0].item_name='Changed'; next.items.push({ ...next.items[0], id:undefined, item_code:'NEW' });
+  assert.doesNotThrow(() => assertEdit(before,next));
+  const patches = [ { items:[] }, { ppkek_number:'OTHER' }, { owner:1310, incoming_date:'2026-12-01' },
+    ...[{ qty:'0.5' },{ item_type:'HIBE-T' },{ item_code:'OTHER' },{ uom:'KG' },{ id:11 }].map(p => ({ items:[{ ...before.items[0],...p }] })) ];
+  for (const patch of patches) assert.throws(() => assertEdit(before,{ ...before,...patch } as never));
+  assert.equal(equalReceipt(before,validateReceipt({ ...editableInput(before), items:[{ ...before.items[0],qty:'1.000' }] },1370)),true);
+});
+function owned() {
+  const v=validateReceipt(raw(),1370); const scope={ company:1370,id:1,date:'2026-12-02',reference:v.wms_id };
+  const o = { control: { company_code:1370,incoming_good_id:1,incoming_date:new Date(scope.date), wms_id:scope.reference, version:1,stock_version:1,stock_state:'PENDING',remaining_keys:stockKeys(1370,v,1),lock_kind:null,send_state:'NONE',claim_id:null,tracking_log_id:null },
+    header:{ ...v,id:1,company_code:1370,incoming_date:new Date(v.incoming_date),invoice_date:null,customs_registration_date:null },
+    items:v.items.map((i,n)=>({ ...i,id:n+1, incoming_good_id:1,incoming_good_company:1370,incoming_good_date:new Date(scope.date), qty:new Prisma.Decimal(i.qty),amount:new Prisma.Decimal(i.amount) })) } as unknown as Owned;
+  return { o,scope };
+}
+test('scoped ownership fails closed without controls or matching reference', async () => {
+  await assert.rejects(readOwned({ $queryRaw: async()=>[] } as never,owned().scope));
+});
+test('stock cascade/name work and key removal commit together, including after BZ lock; JSONB key order independent', async () => {
+  const {o,scope}=owned(); o.control.lock_kind='BZ';
+  o.control.remaining_keys=o.control.remaining_keys.map(k=>({ version:k.version,date:k.date,name:k.name,uom:k.uom,code:k.code,type:k.type,company:k.company }));
+  let calls=0; let removed=false;
+  const tx={ $queryRaw:async(q:any)=>{ calls++; const s=Array.isArray(q)?q.join(''):q.sql; return s.includes('capital_goods_incoming_controls')?[o.control]:[]; },
+    $executeRaw:async()=>{ calls++; removed=true; return 1; }, incoming_goods:{ findMany:async()=>{ calls++;return [o.header]; } },incoming_good_items:{ findMany:async()=>{ calls++;return o.items; } } };
+  const result=await recoverStock({ $transaction:async(f:any)=>f(tx) } as never,scope,1);
+  assert.equal(result.state,'COMPLETE'); assert.equal(removed,true); assert.equal(calls,10); // 6 fixed + 4 per identity.
+});
+test('stock failure rolls back pending-key removal and only conditionally marks current version', async () => {
+  const {o,scope}=owned(); let removal=false; let marked=false;
+  const tx={ $queryRaw:async(q:any)=>{ const s=Array.isArray(q)?q.join(''):q.sql; if(s.includes('recalculate_item'))throw Error('failure');return s.includes('capital_goods_incoming_controls')?[o.control]:[]; },$executeRaw:async()=>{removal=true;},incoming_goods:{findMany:async()=>[o.header]},incoming_good_items:{findMany:async()=>o.items} };
+  const db={ $transaction:async(f:any)=>f(tx),$executeRaw:async(q:any,...args:any[])=>{ marked=true;assert.match(q.join(''),/stock_version =/);assert.ok(args.includes(1)); } };
+  await assert.rejects(recoverStock(db as never,scope,1)); assert.equal(removal,false); assert.equal(marked,true); assert.equal(o.control.remaining_keys.length,1);
+});
+test('DTO hides internal evidence, projects armed as unknown and tracking success disagreement as repair', () => {
+  const {o,scope}=owned(); o.control.send_state='ARMED';o.control.lock_kind='SEZ';
+  const dto=project(o,scope,actor,true,false); assert.equal(dto.send,'UNKNOWN'); assert.equal(dto.actions.send,false);
+  assert.equal(project(o,scope,actor,true,false,'SUCCESS').send,'REPAIR_NEEDED');
+  const serialized=JSON.stringify(dto); for(const key of ['remaining_keys','claim_id','tracking_log_id','payloadHash']) assert.equal(serialized.includes(key),false);
+  o.items[0].item_type='HIBE'; assert.equal(project(o,scope,actor,true,false).actions.stockRetry,true); assert.equal(project(o,scope,actor,true,false).actions.edit,false);
+});
+test('status rejects unbounded and cross-company tuples before a query', async () => {
+  const {scope}=owned(); await assert.rejects(statusBatch({} as never,actor,Array(101).fill(scope)));
+  await assert.rejects(statusBatch({} as never,actor,[{...scope,company:1310}]));
+});
+
+test('actual Edit normalized no-op preserves version and avoids source/control writes; stale and locked commands fail', async()=>{
+ const {o,scope}=owned();o.control.stock_state='COMPLETE';o.control.remaining_keys=[];let writes=0;
+ const tx:any={$queryRaw:async(q:any)=>{const s=Array.isArray(q)?q.join(''):q.sql;return s.includes('capital_goods_incoming_controls')?[o.control]:[];},$executeRaw:async()=>{writes++;return 1;},
+  incoming_goods:{findMany:async()=>[o.header],updateMany:async()=>{writes++;return{count:1};}},incoming_good_items:{findMany:async()=>o.items},
+  companies:{findMany:async()=>[{code:1370},{code:1380}]},item_types:{findMany:async()=>[{item_type_code:'HIBE-M'}]},insw_uom_mapping:{findMany:async()=>[{wms_uom:'PCS'}]},stock_daily_snapshot:{findMany:async()=>[]}};
+ const db:any={$transaction:async(f:any)=>f(tx)};const v=editableInput(sourceInput(o));
+ assert.deepEqual(await editReceipt(db,actor,scope,1,v),{version:1,changed:false});assert.equal(writes,0);
+ await assert.rejects(editReceipt(db,actor,scope,2,v),/EDIT_NOT_ALLOWED/);o.control.lock_kind='SEZ';await assert.rejects(editReceipt(db,actor,scope,1,v),/EDIT_NOT_ALLOWED/);assert.equal(writes,0);
+});
+test('actual BZ Submit locks pending stock without claiming or sending', async()=>{
+ const {o,scope}=owned();scope.company=1310;scope.reference='FI-1310-261202-001';o.control.company_code=1310;o.control.wms_id=scope.reference;o.header.company_code=1310;o.header.wms_id=scope.reference;
+ const bz={...actor,company:1310};let locked=false;
+ const tx:any={$queryRaw:async(q:any)=>{const s=Array.isArray(q)?q.join(''):q.sql;return s.includes('capital_goods_incoming_controls')?[o.control]:[];},$executeRaw:async(q:any)=>{assert.match(q.join(''),/lock_kind = 'BZ'/);assert.doesNotMatch(q.join(''),/claim_id|send_state =/);locked=true;return 1;},
+  incoming_goods:{findMany:async()=>[o.header]},incoming_good_items:{findMany:async()=>o.items},companies:{findMany:async()=>[{code:1310},{code:1380}],findUnique:async()=>({company_type:'BZ'})},
+  item_types:{findMany:async()=>[{item_type_code:'HIBE-M'}]},insw_uom_mapping:{findMany:async()=>[{wms_uom:'PCS'}]},stock_daily_snapshot:{findMany:async()=>[]}};
+ assert.deepEqual(await submitReceipt({$transaction:async(f:any)=>f(tx)} as never,bz,scope,1),{locked:true});assert.equal(locked,true);assert.equal(o.control.stock_state,'PENDING');
+});
+test('stale stock retry cannot mark a newer version failed',async()=>{
+ const {o,scope}=owned();let marked=false;
+ const tx:any={$queryRaw:async(q:any)=>{const s=Array.isArray(q)?q.join(''):q.sql;return s.includes('capital_goods_incoming_controls')?[o.control]:[];},incoming_goods:{findMany:async()=>[o.header]},incoming_good_items:{findMany:async()=>o.items}};
+ await assert.rejects(recoverStock({$transaction:async(f:any)=>f(tx),$executeRaw:async()=>{marked=true;}} as never,scope,2),/STALE_VERSION/);assert.equal(marked,false);
+});
+for(const size of [1,100])test(`batched status ${size} current-page tuples uses nine fixed reads, including active business eligibility`,async()=>{
+ const {o,scope}=owned();let queries=0;const counted=(f:any)=>async(...args:any[])=>{queries++;return f(...args);};
+ const scopes=Array.from({length:size},(_,n)=>({...scope,id:n+1,reference:`FI-1370-261202-${String(n+1).padStart(3,'0')}`}));
+ const controls=scopes.map(s=>({...o.control,incoming_good_id:s.id,wms_id:s.reference}));const headers=scopes.map(s=>({...o.header,id:s.id,wms_id:s.reference}));const items=scopes.map(s=>({...o.items[0],incoming_good_id:s.id}));
+ const tx:any={$queryRaw:counted((q:any)=>q.sql.includes('stock_daily_snapshot')?[]:q.sql.includes('SELECT c.*')?controls:scopes.map(s=>({id:s.id,date:s.date,conflict:false}))),
+  incoming_goods:{findMany:counted(()=>headers)},incoming_good_items:{findMany:counted(()=>items)},companies:{findUnique:counted(()=>({status:'ACTIVE',deleted_at:null,company_type:'SEZ'})),findMany:counted(()=>[{code:1380}])},
+  item_types:{findMany:counted(()=>[{item_type_code:'HIBE-M'}])},insw_uom_mapping:{findMany:counted(()=>[{wms_uom:'PCS'}])},stock_daily_snapshot:{findMany:counted(()=>[])}};
+ const result=await statusBatch({$transaction:async(f:any)=>f(tx)} as never,actor,scopes);assert.equal(result.receipts.length,size);assert.ok(result.receipts.every(r=>r.owned));assert.equal(queries,9);
+ console.log(`OFFLINE_STATUS_QUERY_COUNT tuples=${size} queries=${queries}`);
+});

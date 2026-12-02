@@ -1,5 +1,9 @@
 'use client';
 
+import { ReceiptDialog } from '@/app/components/customs/capital-goods-incoming/ReceiptDialog';
+import { ImportDialog as IncomingImportDialog } from '@/app/components/customs/capital-goods-incoming/ImportDialog';
+import { ReceiptStatus, receiptTuple, useReceiptStatuses } from '@/app/components/customs/capital-goods-incoming/ReceiptStatus';
+
 import { reportingUomPdfColumns } from '@/lib/customs/reporting-uom-columns';
 
 import React, { useState, useEffect, useCallback } from 'react';
@@ -36,6 +40,10 @@ export default function CapitalGoodsTransactionsPage() {
   const [startDate, setStartDate] = useState(now.toISOString().split('T')[0]);
   const [endDate, setEndDate] = useState(now.toISOString().split('T')[0]);
   const [data, setData] = useState<CapitalGoodsTransaction[]>([]);
+  const [incomingOpen, setIncomingOpen] = useState(false);
+  const [incomingImportOpen, setIncomingImportOpen] = useState(false);
+  const [incomingRevision, setIncomingRevision] = useState(0);
+  const incomingStatus = useReceiptStatuses(data, incomingRevision);
   const [loading, setLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [paginationModel, setPaginationModel] = useState({
@@ -51,6 +59,8 @@ export default function CapitalGoodsTransactionsPage() {
   const [deleting, setDeleting] = useState(false);
 
   const columns: GridColDef[] = [
+    { field: 'localIncoming', headerName: 'Local IN status', width: 270, sortable: false,
+      renderCell: params => { const t = receiptTuple(params.row); return t ? <ReceiptStatus value={incomingStatus.receipts.get(`${t.id}/${t.incoming_date}/${t.reference}`)} onSuccess={() => { setIncomingRevision(v => v + 1); fetchData(); }} /> : null; } },
     {
       field: 'no',
       headerName: 'No',
@@ -135,6 +145,8 @@ export default function CapitalGoodsTransactionsPage() {
     },
     {
       field: 'inQty',
+      align: 'right',
+      headerAlign: 'right',
       headerName: 'In',
       width: 80,
       type: 'number',
@@ -142,6 +154,8 @@ export default function CapitalGoodsTransactionsPage() {
     },
     {
       field: 'outQty',
+      align: 'right',
+      headerAlign: 'right',
       headerName: 'Out',
       width: 80,
       type: 'number',
@@ -154,6 +168,8 @@ export default function CapitalGoodsTransactionsPage() {
     },
     {
       field: 'valueAmount',
+      align: 'right',
+      headerAlign: 'right',
       headerName: 'Value Amount',
       width: 120,
       type: 'number',
@@ -169,7 +185,7 @@ export default function CapitalGoodsTransactionsPage() {
       headerAlign: 'center',
       renderCell: (params: GridRenderCellParams) => (
         <Box sx={{ display: 'flex', gap: 1 }}>
-          {isAdmin && (
+          {isAdmin && params.row.transactionType === 'OUT' && (
             <>
               <Tooltip title="Edit">
                 <IconButton
@@ -393,6 +409,8 @@ export default function CapitalGoodsTransactionsPage() {
           />
           <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 2 }}>
             <Stack direction="row" spacing={2}>
+              <Button variant="contained" disabled={loading || !incomingStatus.create} onClick={() => setIncomingOpen(true)}>Add IN</Button>
+              <Button variant="outlined" disabled={loading || !incomingStatus.create} onClick={() => setIncomingImportOpen(true)}>Import IN</Button>
               <Button
                 variant="contained"
                 color="error"
@@ -487,6 +505,8 @@ export default function CapitalGoodsTransactionsPage() {
         />
       </Box>
 
+      <ReceiptDialog open={incomingOpen} onClose={() => setIncomingOpen(false)} onSuccess={handleDialogSuccess} />
+      <IncomingImportDialog open={incomingImportOpen} onClose={() => setIncomingImportOpen(false)} onSuccess={handleDialogSuccess} />
       <AddOutCapitalGoodsDialog
         open={addOutDialogOpen}
         onClose={() => setAddOutDialogOpen(false)}
