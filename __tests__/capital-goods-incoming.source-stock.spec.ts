@@ -4,7 +4,7 @@ import { Prisma } from '@prisma/client';
 import { validateReceipt, decimal, editableInput, realDate } from '../lib/capital-goods-incoming/validation';
 import { saveReceipts, assertEdit, equalReceipt, submitReceipt, editReceipt } from '../lib/capital-goods-incoming/lifecycle';
 import { stockKeys, recoverStock } from '../lib/capital-goods-incoming/stock';
-import { readOwned, sourceInput, type Owned } from '../lib/capital-goods-incoming/repository';
+import { readOwned, sourceInput, headerData, type Owned } from '../lib/capital-goods-incoming/repository';
 import { project, statusBatch } from '../lib/capital-goods-incoming/status';
 import type { Actor } from '../lib/capital-goods-incoming/contracts';
 process.env.CG_IN_CUTOVER_VERIFIED = 'guards-drained-history-acl-uat'; process.env.CG_IN_ENABLED_COMPANIES = '1310,1370,1380';
@@ -39,6 +39,22 @@ test('free movement retained for receiving SEZ and rejected for BZ', () => {
   const v = { ...raw(), customs_document_type:'free_movement-IN', ppkek_number:'PP', customs_registration_date:'2026-12-01' };
   assert.equal(validateReceipt(v,1370).customs_document_type,'free_movement-IN');
   assert.throws(() => validateReceipt({ ...v, wms_id:'FI-1310-261202-001' },1310));
+});
+for (const [api, stored] of [['free_movement','FREE_MOVEMENT'], ['free_movement-IN','FREE_MOVEMENT_IN'], ['BC23','BC23'], ['PPKEKTLDDP','PPKEKTLDDP']]) test(`persistence maps validated ${api} to Prisma ${stored}`, async () => {
+  const v = { ...raw(), customs_document_type:api, ppkek_number:'PP', customs_registration_date:'2026-12-01' };
+  const h = createDB(); await saveReceipts(h.db,actor,[v]);
+  assert.equal(h.state.headers[0].customs_document_type,stored);
+  assert.equal(h.state.headers[0].is_non_facility,false);
+  if (api.startsWith('free_movement')) {
+    assert.throws(() => validateReceipt({ ...v,wms_id:'FI-1310-261202-001' },1310),/SEZ_REQUIRED/);
+  }
+});
+test('persistence preserves N/N/N nulls and rejects unsupported customs values', () => {
+  const v=validateReceipt(raw(),1370), h=headerData(v,1370);
+  assert.equal(h.customs_document_type,null); assert.equal(h.customs_registration_date,null);
+  assert.equal(h.ppkek_number,'N'); assert.equal(h.is_non_facility,true);
+  assert.throws(()=>headerData({...v,customs_document_type:'untrusted'},1370),/Unsupported customs_document_type/);
+  assert.throws(()=>validateReceipt({...raw(),customs_document_type:'free_movement-OUT',ppkek_number:'PP',customs_registration_date:'2026-12-01'},1370),/INVALID_CUSTOMS/);
 });
 for (const count of [1,100,1000]) test(`atomic source/control inserts: ${count} items; fixed batched query cost`, async () => {
   const h = createDB(); const scopes = await saveReceipts(h.db,actor,[raw(count)]);
@@ -80,11 +96,17 @@ test('scoped ownership fails closed without controls or matching reference', asy
 test('stock cascade/name work and key removal commit together, including after BZ lock; JSONB key order independent', async () => {
   const {o,scope}=owned(); o.control.lock_kind='BZ';
   o.control.remaining_keys=o.control.remaining_keys.map(k=>({ version:k.version,date:k.date,name:k.name,uom:k.uom,code:k.code,type:k.type,company:k.company }));
-  let calls=0; let removed=false;
-  const tx={ $queryRaw:async(q:any)=>{ calls++; const s=Array.isArray(q)?q.join(''):q.sql; return s.includes('capital_goods_incoming_controls')?[o.control]:[]; },
+  let calls=0; let removed=false; let synced=false;
+  const tx={ $queryRaw:async(q:any,...values:any[])=>{ calls++; const s=Array.isArray(q)?q.join(''):q.sql;
+    if(s.includes('sync_item_description_from_payload')) {
+      assert.match(s,/SELECT \* FROM sync_item_description_from_payload\(/);
+      assert.deepEqual(values,[1370,'HIBE-M','ITEM-0','PCS','Machine']); synced=true;
+      return [{sds_updated_count:1,wip_updated_count:0}];
+    }
+    return s.includes('capital_goods_incoming_controls')?[o.control]:[]; },
     $executeRaw:async()=>{ calls++; removed=true; return 1; }, incoming_goods:{ findMany:async()=>{ calls++;return [o.header]; } },incoming_good_items:{ findMany:async()=>{ calls++;return o.items; } } };
   const result=await recoverStock({ $transaction:async(f:any)=>f(tx) } as never,scope,1);
-  assert.equal(result.state,'COMPLETE'); assert.equal(removed,true); assert.equal(calls,10); // 6 fixed + 4 per identity.
+  assert.equal(result.state,'COMPLETE'); assert.equal(removed,true); assert.equal(synced,true); assert.equal(calls,10); // 6 fixed + 4 per identity.
 });
 test('stock failure rolls back pending-key removal and only conditionally marks current version', async () => {
   const {o,scope}=owned(); let removal=false; let marked=false;

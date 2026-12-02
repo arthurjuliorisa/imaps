@@ -27,7 +27,7 @@ export async function recoverStock(db: PrismaClient, scope: Scope, version: numb
       for (const k of work) {
         await tx.$queryRaw`SELECT * FROM upsert_item_stock_snapshot(${k.company}::int, ${k.type}::varchar, ${k.code}::varchar, ${k.name}::varchar, ${k.uom}::varchar, ${k.date}::date)`;
         await tx.$queryRaw`SELECT recalculate_item_snapshots_from_date(${k.company}::int, ${k.type}::varchar, ${k.code}::varchar, ${k.uom}::varchar, ${k.date}::date)`;
-        await tx.$queryRaw`SELECT sync_item_description_from_payload(${k.company}::int, ${k.type}::varchar, ${k.code}::varchar, ${k.name}::varchar, ${k.uom}::varchar)`;
+        await tx.$queryRaw`SELECT * FROM sync_item_description_from_payload(${k.company}::int, ${k.type}::varchar, ${k.code}::varchar, ${k.uom}::varchar, ${k.name}::varchar)`;
       }
       const completed = new Set(work.map(k => signature(k)));
       const next = remaining.filter(k => !completed.has(signature(k)));

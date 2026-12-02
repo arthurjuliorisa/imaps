@@ -1,4 +1,6 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
+import { mapCustomsDocumentType } from '../customs/customs-document-type-mapper';
+import type { CustomsDocumentTypeValue } from '../validators/constants/customs-document-types';
 import { fail, type Scope, type Control, type ReceiptInput, type Actor } from './contracts';
 export type DB = Prisma.TransactionClient;
 export function tuple(scope: Scope) {
@@ -37,7 +39,7 @@ export function sourceInput(o: Owned): ReceiptInput {
 }
 export function headerData(v: ReceiptInput, company: number) {
   return { company_code: company, wms_id: v.wms_id, incoming_date: new Date(v.incoming_date), owner: v.owner,
-    customs_document_type: v.customs_document_type as Prisma.incoming_goodsCreateManyInput['customs_document_type'],
+    customs_document_type: v.customs_document_type === null ? null : mapCustomsDocumentType(v.customs_document_type as CustomsDocumentTypeValue),
     ppkek_number: v.ppkek_number, customs_registration_date: v.customs_registration_date ? new Date(v.customs_registration_date) : null,
     is_non_facility: v.is_non_facility, incoming_evidence_number: v.incoming_evidence_number, invoice_number: v.invoice_number,
     invoice_date: v.invoice_date ? new Date(v.invoice_date) : null, shipper_name: v.shipper_name, timestamp: new Date() };
