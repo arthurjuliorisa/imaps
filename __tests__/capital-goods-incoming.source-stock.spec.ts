@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Prisma } from '@prisma/client';
 import { validateReceipt, decimal, editableInput, realDate } from '../lib/capital-goods-incoming/validation';
-import { saveReceipts, assertEdit, equalReceipt, submitReceipt, editReceipt } from '../lib/capital-goods-incoming/lifecycle';
+import { saveManualReceipt, saveReceipts, assertEdit, equalReceipt, submitReceipt, editReceipt } from '../lib/capital-goods-incoming/lifecycle';
 import { stockKeys, recoverStock } from '../lib/capital-goods-incoming/stock';
 import { readOwned, sourceInput, headerData, type Owned } from '../lib/capital-goods-incoming/repository';
 import { project, statusBatch } from '../lib/capital-goods-incoming/status';
@@ -16,7 +16,7 @@ function createDB(collision = false) {
   const state = { headers: [] as any[], items: [] as any[], controls: 0 }; let queries = 0; let rejectOwner = false;
   const counted = (f: (...args: any[]) => any) => async (...args: any[]) => { queries++; return f(...args); };
   const tx = {
-    $queryRaw: counted((q: any) => q.sql?.includes('stock_daily_snapshot') ? [] : [{ conflict: false }]), $executeRaw: counted(() => { if (collision) throw Object.assign(Error('control unique collision'), { code: 'P2002' }); state.controls++; return 1; }),
+    $queryRaw: counted((q: any) => q.sql?.includes('p.prefix') ? [{ prefix: 'FI-1370-261202-', maximum: '4' }] : q.sql?.includes('stock_daily_snapshot') ? [] : [{ conflict: false }]), $executeRaw: counted(() => { if (collision) throw Object.assign(Error('control unique collision'), { code: 'P2002' }); state.controls++; return 1; }),
     companies: { findMany: counted(() => (rejectOwner ? [1370] : [1370,1380]).map(code => ({ code }))) },
     item_types: { findMany: counted(() => [{ item_type_code: 'HIBE-M' }]) },
     insw_uom_mapping: { findMany: counted(() => [{ wms_uom: 'PCS' }]) }, stock_daily_snapshot: { findMany: counted(() => []) },
@@ -24,7 +24,7 @@ function createDB(collision = false) {
     incoming_good_items: { createMany: counted(({ data }) => { assert.ok(data.length <= 100); state.items.push(...data); return { count: data.length }; }) },
   };
   const db = { $transaction: async (fn: (tx: unknown) => Promise<unknown>) => { const prior = { headers: [...state.headers], items: [...state.items], controls: state.controls }; try { return await fn(tx); } catch (e) { Object.assign(state, prior); throw e; } } };
-  return { db: db as never, state, queries: () => queries, inactiveOwner: () => { rejectOwner = true; } };
+  return { db: db as never, tx, state, queries: () => queries, inactiveOwner: () => { rejectOwner = true; } };
 }
 test('exact decimal strings and real dates reject rounding, exponent, future and partial markers', () => {
   assert.equal(decimal('999999999999.999',15,3,true),'999999999999.999'); assert.equal(decimal('0.0000',18,4,false),'0');
@@ -157,4 +157,60 @@ for(const size of [1,100])test(`batched status ${size} current-page tuples uses 
   item_types:{findMany:counted(()=>[{item_type_code:'HIBE-M'}])},insw_uom_mapping:{findMany:counted(()=>[{wms_uom:'PCS'}])},stock_daily_snapshot:{findMany:counted(()=>[])}};
  const result=await statusBatch({$transaction:async(f:any)=>f(tx)} as never,actor,scopes);assert.equal(result.receipts.length,size);assert.ok(result.receipts.every(r=>r.owned));assert.equal(queries,9);
  console.log(`OFFLINE_STATUS_QUERY_COUNT tuples=${size} queries=${queries}`);
+});
+
+// Transaction doubles verify dispatch/rollback behavior, not PostgreSQL concurrency.
+test('manual omitted FI allocates inside transaction and returns the actual persisted reference', async () => {
+  const h = createDB(); const { wms_id: _reference, ...input } = raw();
+  const scopes = await saveManualReceipt(h.db, actor, input);
+  assert.equal(scopes[0].reference, 'FI-1370-261202-005');
+  assert.equal(h.state.headers[0].wms_id, scopes[0].reference);
+  assert.equal(h.state.items.length, 1); assert.equal(h.state.controls, 1);
+  assert.equal(h.queries(), 10); // one additional allocation scan, same safety checks
+});
+test('manual explicit preview stays exact; invalid supplied FI never allocates; Excel still requires FI', async () => {
+  const h = createDB(); const scopes = await saveManualReceipt(h.db, actor, raw());
+  assert.equal(scopes[0].reference, raw().wms_id); assert.equal(h.queries(), 9);
+  for (const wms_id of ['', ' ', null, undefined, 'fi-1370-261202-001', 'FI-1370-261201-001']) {
+    const invalid = createDB(); await assert.rejects(saveManualReceipt(invalid.db, actor, { ...raw(), wms_id })); assert.equal(invalid.queries(), 0);
+  }
+  const { wms_id: _reference, ...input } = raw();
+  await assert.rejects(saveReceipts(createDB().db, actor, [input]), /INVALID_RECEIPT/);
+});
+test('stale reviewed FI conflicts without replacement or partial writes', async () => {
+  const h = createDB(); h.tx.$queryRaw = async () => [{ conflict: true }] as never;
+  await assert.rejects(saveManualReceipt(h.db, actor, raw()), /REFERENCE_HISTORY_CONFLICT/);
+  assert.deepEqual(h.state, { headers: [], items: [], controls: 0 });
+});
+test('automatic unique collision rolls back all rows, including raw SQL control collisions', async () => {
+  for (const failure of [{ code: 'P2002' }, { code: 'P2010', meta: { code: '23505' } }]) {
+    const h = createDB(); h.tx.$executeRaw = async () => { throw Object.assign(Error('synthetic unique'), failure); };
+    const { wms_id: _reference, ...input } = raw();
+    await assert.rejects(saveManualReceipt(h.db, actor, input), /REFERENCE_CONFLICT/);
+    assert.deepEqual(h.state, { headers: [], items: [], controls: 0 });
+  }
+});
+test('overlapping automatic allocations allow one commit and one controlled unique conflict in a transaction double', async () => {
+  const committed = new Map<string, unknown>(); let arrivals = 0; let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const db = { $transaction: async (fn: any) => {
+    const h = createDB(); const result = await fn(h.tx);
+    if (++arrivals === 2) release(); await barrier;
+    const reference = h.state.headers[0].wms_id;
+    if (committed.has(reference)) throw Object.assign(Error('unique collision'), { code: 'P2002' });
+    committed.set(reference, h.state); return result;
+  } } as never;
+  const { wms_id: _reference, ...input } = raw();
+  const results = await Promise.allSettled([saveManualReceipt(db, actor, input), saveManualReceipt(db, actor, input)]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  assert.match((results.find(r => r.status === 'rejected') as PromiseRejectedResult).reason.message, /REFERENCE_CONFLICT/);
+  assert.equal(committed.size, 1);
+  assert.equal((Array.from(committed.values())[0] as any).items.length, 1);
+});
+test('manual uncertain commit is never retried or classified as a unique collision', async () => {
+  let attempts = 0; const h = createDB();
+  const db = { $transaction: async (fn: any) => { attempts++; await fn(h.tx); throw Object.assign(Error('lost commit acknowledgement'), { code: 'P2028' }); } } as never;
+  const { wms_id: _reference, ...input } = raw();
+  await assert.rejects(saveManualReceipt(db, actor, input), /lost commit acknowledgement/);
+  assert.equal(attempts, 1);
 });

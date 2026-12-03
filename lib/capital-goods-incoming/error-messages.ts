@@ -41,7 +41,7 @@ const messages: Record<string, string> = {
   RECEIPT_GROUP_LIMIT: 'Use between 1 and 100 receipt groups and no more than 1,000 items.',
   INVALID_NEW_ITEMS: 'New receipts require up to 1,000 new items without existing item IDs.',
   DUPLICATE_REFERENCE: 'Each receipt must have a distinct reviewed FI reference. Preview the groups again.',
-  REFERENCE_CONFLICT: 'A reviewed reference is already used. Check saved receipts before obtaining another preview.',
+  REFERENCE_CONFLICT: 'The FI reference collided with another save; this transaction was rolled back. Check saved receipts, then retry an unpreviewed Save or obtain a new preview.',
   REFERENCE_HISTORY_CONFLICT: 'The reference has existing history. Ask an administrator to reconcile it before proceeding.',
   UNAUTHORIZED: 'Your session is unavailable. Sign in again, then check saved receipt status.',
   FORBIDDEN: 'You do not have permission for this action. Ask an administrator to check access.',
@@ -90,7 +90,7 @@ export async function readResult(response: Response, operation: Operation) {
   if (!result || typeof result !== 'object') throw new LocalRequestError(operation, response.status);
   if (!response.ok) throw new LocalRequestError(operation, response.status, result.code, result.diagnostic, result.context);
   const valid = operation === 'confirm' ? Array.isArray(result) && result.length > 0
-    : operation === 'save' ? result.success === true && Array.isArray(result.receipts) && result.receipts.length > 0
+    : operation === 'save' ? result.success === true && Array.isArray(result.receipts) && result.receipts.length > 0 && result.receipts.every((r: { company?: unknown; id?: unknown; date?: unknown; reference?: unknown } | null) => r && Number.isSafeInteger(r.company) && Number.isSafeInteger(r.id) && Number(r.id) > 0 && typeof r.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(r.date) && typeof r.reference === 'string' && r.reference.length > 0)
     : operation === 'edit' ? Number.isSafeInteger(result.version) && typeof result.changed === 'boolean'
     : operation === 'preview' ? Array.isArray(result.receipts) && Array.isArray(result.errors) && typeof result.workbookHash === 'string'
     : operation === 'reference' ? Array.isArray(result.references) && result.references.every((v: unknown) => typeof v === 'string')

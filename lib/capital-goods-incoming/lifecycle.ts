@@ -1,8 +1,8 @@
 import type { PrismaClient } from '@prisma/client';
 import { assertGate } from './auth';
 import { fail, ReceiptError, type Actor, type ReceiptInput, type Scope } from './contracts';
-import { validateReceipt, editableInput } from './validation';
-import { assertReferencesUnused } from './namespace';
+import { validateReceipt, editableInput, realDate } from './validation';
+import { assertReferencesUnused, previewReferences, referenceAfter } from './namespace';
 import { insertReceipts, transaction, validateMasters, readOwned, sourceInput, headerData, itemTuple, itemData } from './repository';
 import { stockKeys } from './stock';
 export function assertEdit(before: ReceiptInput, after: ReceiptInput) {
@@ -26,7 +26,21 @@ export function equalReceipt(a: ReceiptInput, b: ReceiptInput): boolean {
       [i.id, i.item_type, i.item_code, i.item_name, i.hs_code, i.uom, i.qty, i.currency, i.amount])]);
   return normalized(a) === normalized(b);
 }
+/** Only the manual POST permits omission. Edit and Excel keep the exact-reference contract. */
+export async function saveManualReceipt(db: PrismaClient, actor: Actor, raw: unknown) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.prototype.hasOwnProperty.call(raw, 'wms_id')) {
+    return saveReceipts(db, actor, [raw]);
+  }
+  const input = raw as Record<string, unknown>;
+  // Validate all fields before SQL; this candidate is never persisted or returned.
+  if (typeof input.incoming_date !== 'string' || !realDate(input.incoming_date)) fail('INVALID_RECEIPT', 400, { field: 'incoming_date' });
+  const candidate = { ...input, wms_id: referenceAfter(actor.company, input.incoming_date, '0') };
+  return persistReceipts(db, actor, [candidate], true);
+}
 export async function saveReceipts(db: PrismaClient, actor: Actor, raw: unknown[]) {
+  return persistReceipts(db, actor, raw, false);
+}
+async function persistReceipts(db: PrismaClient, actor: Actor, raw: unknown[], allocate: boolean) {
   assertGate(actor.company);
   if (!actor.grants.canView || !actor.grants.canCreate) fail('FORBIDDEN', 403);
   if (!raw.length || raw.length > 100) fail('RECEIPT_GROUP_LIMIT', 400);
@@ -37,11 +51,18 @@ export async function saveReceipts(db: PrismaClient, actor: Actor, raw: unknown[
   if (values.flatMap(v => v.items).length > 1000 || values.some(v => v.items.some(i => i.id !== undefined))) fail('INVALID_NEW_ITEMS', 400);
   if (new Set(values.map(v => v.wms_id)).size !== values.length) fail('DUPLICATE_REFERENCE', 400);
   try { return await transaction(db, async tx => {
+    if (allocate) {
+      // Allocation, history exclusion and all writes share one rollback boundary.
+      // Concurrent allocators may select the same FI; existing unique constraints
+      // reject one transaction in full. Never retry an uncertain commit.
+      const [reference] = await previewReferences(tx, actor.company, [values[0].incoming_date]);
+      values[0] = { ...values[0], wms_id: reference };
+    }
     await assertReferencesUnused(tx, actor.company, values.map(v => v.wms_id));
     await validateMasters(tx, actor.company, values);
     return insertReceipts(tx, actor, values, (v, version) => stockKeys(actor.company, v, version));
   }); } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && ['P2002', '23505'].includes(String(error.code))) fail('REFERENCE_CONFLICT');
+    if (error && typeof error === 'object' && 'code' in error && (['P2002', '23505'].includes(String(error.code)) || error.code === 'P2010' && 'meta' in error && (error.meta as { code?: string } | undefined)?.code === '23505')) fail('REFERENCE_CONFLICT');
     throw error;
   }
 }

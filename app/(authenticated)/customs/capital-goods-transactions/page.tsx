@@ -2,14 +2,15 @@
 
 import { ReceiptDialog } from '@/app/components/customs/capital-goods-incoming/ReceiptDialog';
 import { ImportDialog as IncomingImportDialog } from '@/app/components/customs/capital-goods-incoming/ImportDialog';
-import { ReceiptStatus, receiptTuple, useReceiptStatuses } from '@/app/components/customs/capital-goods-incoming/ReceiptStatus';
+import { ReceiptStatus, receiptKey, receiptTuple, useReceiptStatuses } from '@/app/components/customs/capital-goods-incoming/ReceiptStatus';
 
 import { reportingUomPdfColumns } from '@/lib/customs/reporting-uom-columns';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useSession } from 'next-auth/react';
-import { Box, Stack, Button, CircularProgress, Typography, TextField, InputAdornment, IconButton, Tooltip, Dialog, DialogTitle, DialogContent, DialogContentText, DialogActions } from '@mui/material';
+import { Box, Stack, Button, CircularProgress, Typography, TextField, InputAdornment, IconButton, Tooltip, Dialog, DialogTitle, DialogContent, DialogContentText, DialogActions, Alert } from '@mui/material';
 import {
+  AddCircleOutline as AddIcon,
   RemoveCircleOutline as RemoveIcon,
   UploadFile as UploadFileIcon,
   Search as SearchIcon,
@@ -42,8 +43,10 @@ export default function CapitalGoodsTransactionsPage() {
   const [data, setData] = useState<CapitalGoodsTransaction[]>([]);
   const [incomingOpen, setIncomingOpen] = useState(false);
   const [incomingImportOpen, setIncomingImportOpen] = useState(false);
-  const [incomingRevision, setIncomingRevision] = useState(0);
-  const incomingStatus = useReceiptStatuses(data, incomingRevision);
+  const company = session?.user.companyCode ?? '';
+  const incomingStatus = useReceiptStatuses(data, company);
+  const listGeneration = useRef(0);
+
   const [loading, setLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [paginationModel, setPaginationModel] = useState({
@@ -57,6 +60,9 @@ export default function CapitalGoodsTransactionsPage() {
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [selectedTransaction, setSelectedTransaction] = useState<CapitalGoodsTransaction | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const listScope = JSON.stringify([company, startDate, endDate, paginationModel.page, paginationModel.pageSize, searchQuery]);
+  const activeListScope = useRef(listScope);
+  activeListScope.current = listScope;
 
   const columns: GridColDef[] = [
     {
@@ -185,7 +191,8 @@ export default function CapitalGoodsTransactionsPage() {
         <Box sx={{ display: 'flex', gap: 1 }}>
           {(() => {
             const t = receiptTuple(params.row);
-            return t ? <ReceiptStatus value={incomingStatus.receipts.get(`${t.id}/${t.incoming_date}/${t.reference}`)} onSuccess={() => { setIncomingRevision(v => v + 1); fetchData(); }} /> : null;
+            const value = t ? incomingStatus.receipts.get(`${t.id}/${t.incoming_date}/${t.reference}`) : undefined;
+            return value ? <ReceiptStatus key={receiptKey(value)} value={value} stale={incomingStatus.stale.has(receiptKey(value))} invalidate={incomingStatus.invalidate} refresh={incomingStatus.refresh} onSuccess={() => { void fetchData(); }} /> : null;
           })()}
           {isAdmin && params.row.transactionType === 'OUT' && (
             <>
@@ -215,6 +222,8 @@ export default function CapitalGoodsTransactionsPage() {
   ];
 
   const fetchData = useCallback(async () => {
+    if (activeListScope.current !== listScope) return;
+    const generation = ++listGeneration.current;
     setLoading(true);
     try {
       const params = new URLSearchParams({
@@ -232,20 +241,23 @@ export default function CapitalGoodsTransactionsPage() {
       }
 
       const result = await response.json();
+      if (generation !== listGeneration.current || activeListScope.current !== listScope) return;
       setData(result.data || []);
       setRowCount(result.pagination?.totalRecords || 0);
     } catch (error) {
+      if (generation !== listGeneration.current || activeListScope.current !== listScope) return;
       console.error('Error fetching capital goods transactions:', error);
       toast.error('Failed to load capital goods transaction data');
       setData([]);
       setRowCount(0);
     } finally {
-      setLoading(false);
+      if (generation === listGeneration.current && activeListScope.current === listScope) setLoading(false);
     }
-  }, [startDate, endDate, paginationModel.page, paginationModel.pageSize, searchQuery, toast]);
+  }, [listScope, startDate, endDate, paginationModel.page, paginationModel.pageSize, searchQuery, toast]);
 
   useEffect(() => {
     fetchData();
+    return () => { listGeneration.current++; };
   }, [fetchData]);
 
   const handleAddOut = () => {
@@ -411,8 +423,7 @@ export default function CapitalGoodsTransactionsPage() {
           />
           <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 2 }}>
             <Stack direction="row" spacing={2}>
-              <Button variant="contained" color="success" startIcon={<RemoveIcon />} disabled={loading || !incomingStatus.create} onClick={() => setIncomingOpen(true)}>Add IN</Button>
-              <Button variant="contained" color="success" startIcon={<UploadFileIcon />} disabled={loading || !incomingStatus.create} onClick={() => setIncomingImportOpen(true)}>Import IN</Button>
+              <Button variant="contained" color="success" startIcon={<AddIcon />} disabled={loading || !incomingStatus.create} onClick={() => setIncomingOpen(true)}>Add IN</Button>
               <Button
                 variant="contained"
                 color="error"
@@ -420,10 +431,11 @@ export default function CapitalGoodsTransactionsPage() {
                 onClick={handleAddOut}
                 disabled={loading}
               >
-                Add Out
+                Add OUT
               </Button>
+              <Button variant="outlined" color="success" startIcon={<UploadFileIcon />} disabled={loading || !incomingStatus.create} onClick={() => setIncomingImportOpen(true)}>Import IN</Button>
               <Button
-                variant="contained"
+                variant="outlined"
                 color="error"
                 startIcon={<UploadFileIcon />}
                 onClick={handleImportExcel}
@@ -441,6 +453,7 @@ export default function CapitalGoodsTransactionsPage() {
         </Stack>
       }
     >
+      {incomingStatus.error && <Alert severity="error">{incomingStatus.error}</Alert>}
       <Box sx={{ width: '100%', mt: 3 }}>
         <Box sx={{ display: 'flex', justifyContent: 'flex-end', mb: 3, px: 3 }}>
           <TextField

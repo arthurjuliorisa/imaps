@@ -84,10 +84,10 @@ test('Confirm handler sends once, refreshes after ambiguous response, and disabl
   const Module = require('node:module'); const mod = new Module(process.cwd() + '/app/components/customs/capital-goods-incoming/ReceiptStatus.tsx');
   const slots: any[] = []; let cursor = 0;
   const react = { useState: (initial: any) => { const index = cursor++; if (!(index in slots)) slots[index] = initial; return [slots[index], (next: any) => { slots[index] = typeof next === 'function' ? next(slots[index]) : next; }]; }, useRef: (initial: any) => { const index = cursor++; return slots[index] ??= { current: initial }; }, useEffect: () => {} };
-  mod.require = (name: string) => name === 'react' ? react : name === '@mui/material' ? new Proxy({}, { get: (_, key) => key }) : name.includes('ToastProvider') ? { useToast: () => ({ success() {}, error() {} }) } : name === './ReceiptDialog' ? { ReceiptDialog: 'ReceiptDialog', ReceiptDetails: 'ReceiptDetails' } : name.includes('error-messages') ? require('../lib/capital-goods-incoming/error-messages') : require(name);
+  mod.require = (name: string) => name === 'react' ? react : ['@mui/material','@mui/icons-material'].includes(name) ? new Proxy({}, { get: (_, key) => key }) : name.includes('ToastProvider') ? { useToast: () => ({ success() {}, error() {} }) } : name === './ReceiptDialog' ? { ReceiptDialog: 'ReceiptDialog', ReceiptDetails: 'ReceiptDetails' } : name.includes('error-messages') ? require('../lib/capital-goods-incoming/error-messages') : require(name);
   mod._compile(ts.transpileModule(readFileSync(mod.id, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.ReactJSX } }).outputText, mod.id);
   let refreshes = 0; const value = { id: 1, date: '2026-12-02', reference: raw.wms_id, version: 1, stock: 'PENDING', locked: false, send: 'NONE', actions: { submit: true }, receipt: raw };
-  const render = () => { cursor = 0; return mod.exports.ReceiptStatus({ value, onSuccess: () => { refreshes++; } }); };
+  const render = () => { cursor = 0; return mod.exports.ReceiptStatus({ value, invalidate: () => true, refresh: async () => { refreshes++; return value; }, onSuccess: () => { throw Error('Status actions must not reload list'); } }); };
   const buttons = (node: any): any[] => !node || typeof node !== 'object' ? [] : Array.isArray(node) ? node.flatMap(buttons) : [...(node.type === 'Button' ? [node] : []), ...buttons(node.props?.children)];
   buttons(render()).find(b => b.props.children === 'BZ Submit').props.onClick();
   const confirm = buttons(render()).find(b => Array.isArray(b.props.children) && b.props.children[0] === 'Confirm ');
@@ -147,4 +147,11 @@ test('workbook validation reports row, column, group, bounded invalid value and 
   }));
   assert.equal(header.errors[0].code, 'GROUP_HEADER_MISMATCH'); assert.equal(header.errors[0].row, 3);
   assert.equal(header.errors[0].group, 'receipt-1'); assert.equal(header.errors[0].context?.column, 'C'); assert.equal(header.errors[0].context?.value, '1310');
+});
+
+test('malformed manual Save references remain uncertain and cannot be reported as persisted success', async () => {
+  for (const receipt of [{}, { company: 1310, id: 1, date: '2026-12-02', reference: '' }]) {
+    const error = await readResult(Response.json({ success: true, receipts: [receipt] }), 'save').catch(e => e);
+    assert.equal(uncertainRequest(error), true);
+  }
 });
