@@ -409,8 +409,8 @@ export default function CapitalGoodsTransactionsPage() {
           />
           <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 2 }}>
             <Stack direction="row" spacing={2}>
-              <Button variant="contained" disabled={loading || !incomingStatus.create} onClick={() => setIncomingOpen(true)}>Add IN</Button>
-              <Button variant="outlined" disabled={loading || !incomingStatus.create} onClick={() => setIncomingImportOpen(true)}>Import IN</Button>
+              <Button variant="contained" color="success" startIcon={<RemoveIcon />} disabled={loading || !incomingStatus.create} onClick={() => setIncomingOpen(true)}>Add IN</Button>
+              <Button variant="contained" color="success" startIcon={<UploadFileIcon />} disabled={loading || !incomingStatus.create} onClick={() => setIncomingImportOpen(true)}>Import IN</Button>
               <Button
                 variant="contained"
                 color="error"
@@ -422,12 +422,12 @@ export default function CapitalGoodsTransactionsPage() {
               </Button>
               <Button
                 variant="contained"
-                color="primary"
+                color="error"
                 startIcon={<UploadFileIcon />}
                 onClick={handleImportExcel}
                 disabled={loading}
               >
-                Import from Excel
+                Import OUT
               </Button>
             </Stack>
             <ExportButtons

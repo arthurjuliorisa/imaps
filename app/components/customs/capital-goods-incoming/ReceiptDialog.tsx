@@ -1,6 +1,8 @@
 'use client';
 import { useEffect, useState } from 'react';
-import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, Stack, TextField, Typography } from '@mui/material';
+import { Alert, Box, Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, Stack, TextField, Typography } from '@mui/material';
+import { alpha } from '@mui/material/styles';
+import { Add, Close, Save } from '@mui/icons-material';
 import { useToast } from '@/app/components/ToastProvider';
 import type { ReceiptDTO } from '@/lib/capital-goods-incoming/contracts';
 import { INCOMING_CUSTOMS_TYPES } from '@/lib/validators/constants/customs-document-types';
@@ -41,38 +43,41 @@ export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boo
       toast.success(`${value.wms_id}: saved. Check stock status before Send.`); onSuccess(); onClose();
     } catch (e) { setError((e as Error).message); toast.error((e as Error).message); } finally { setBusy(false); }
   };
-  const field = (key: keyof Omit<typeof value, 'items'>, label: string, immutable = false) => <TextField key={key} size="small" label={label} value={value[key]} disabled={busy || !!receipt && immutable}
+  const field = (key: keyof Omit<typeof value, 'items'>, label: string, immutable = false) => <TextField key={key} fullWidth label={label} value={value[key]} disabled={busy || !!receipt && immutable}
     onChange={e => setValue(v => ({ ...v, [key]: e.target.value, ...(key === 'incoming_date' ? { wms_id: '' } : {}) }))} />;
-  return <Dialog open={open} onClose={busy ? undefined : onClose} maxWidth="lg" fullWidth>
-    <DialogTitle>{receipt ? 'Edit Capital Goods IN' : 'Add Capital Goods IN'}</DialogTitle>
-    <DialogContent><Stack spacing={2} sx={{ pt: 1, textAlign: 'left' }}>
+  return <Dialog open={open} onClose={busy ? undefined : onClose} maxWidth="md" fullWidth PaperProps={{ sx: { borderRadius: 2 } }}>
+    <DialogTitle sx={theme => ({ bgcolor: alpha(theme.palette.primary.main, 0.08), borderBottom: `1px solid ${alpha(theme.palette.primary.main, 0.1)}` })}>
+      <Typography component="div" fontWeight="bold" color="primary.main" sx={{ fontSize: '1.25rem' }}>{receipt ? 'Edit Capital Goods IN' : 'Add Capital Goods IN'}</Typography>
+      <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>Record incoming capital goods transaction</Typography>
+    </DialogTitle>
+    <DialogContent sx={{ mt: 3 }}><Stack spacing={3} sx={{ textAlign: 'left' }}>
       {error && <Alert severity="error">{error}</Alert>}
       <Alert severity="info">Save commits the receipt with separate stock processing. INSW requires an explicit Send. Reference and date stay fixed after Save.</Alert>
-      <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 2 }}>
+      <Box sx={{ p: 2, borderRadius: 1, border: '1px solid', borderColor: 'divider', bgcolor: theme => alpha(theme.palette.primary.main, 0.02), display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))' }, gap: 2 }}>
         {field('incoming_date', 'Incoming date (YYYY-MM-DD)', true)}
-        <TextField size="small" label="Reviewed FI reference" value={value.wms_id} slotProps={{ input: { readOnly: true } }} />
-        {!receipt && <Button onClick={preview} disabled={busy}>Preview reference</Button>}
+        <TextField fullWidth label="Reviewed FI reference" value={value.wms_id} slotProps={{ input: { readOnly: true } }} />
+        {!receipt && <Button variant="outlined" sx={{ textTransform: 'none' }} onClick={preview} disabled={busy}>Preview reference</Button>}
         {field('owner', 'Owner company code')}{field('incoming_evidence_number', 'Evidence number')}{field('shipper_name', 'Supplier')}
-        <TextField size="small" select label="Customs type" value={value.customs_document_type} disabled={busy || !!receipt}
+        <TextField fullWidth select label="Customs type" value={value.customs_document_type} disabled={busy || !!receipt}
           onChange={e => setValue(v => ({ ...v, customs_document_type: e.target.value, ...(e.target.value === 'N' ? { ppkek_number: 'N', customs_registration_date: 'N' } : { ppkek_number: '', customs_registration_date: '' }) }))}>
           <MenuItem value="N">N — Non facility</MenuItem>{INCOMING_CUSTOMS_TYPES.map(t => <MenuItem key={t} value={t}>{t}</MenuItem>)}
         </TextField>
         {field('ppkek_number', 'PPKEK / N', true)}{field('customs_registration_date', 'Registration date / N', true)}
         {field('invoice_number', 'Invoice number (optional pair)')}{field('invoice_date', 'Invoice date (YYYY-MM-DD)')}
       </Box>
-      {value.items.map((item, index) => <Box key={index} sx={{ border: 1, borderColor: 'divider', borderRadius: 1, p: 2 }}>
-        <Typography variant="subtitle2" sx={{ mb: 1 }}>Item {index + 1}</Typography>
-        <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 1 }}>
+      {value.items.map((item, index) => <Box key={index} sx={{ border: 1, borderColor: 'divider', borderRadius: 1, p: 2, bgcolor: theme => alpha(theme.palette.primary.main, 0.02) }}>
+        <Typography variant="subtitle2" fontWeight="bold" sx={{ mb: 2 }}>Item {index + 1}</Typography>
+        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))' }, gap: 2 }}>
           {Object.keys(line()).map(k => { const key = k as keyof typeof item;
             const immutable = !!receipt && 'id' in item && ['item_type','item_code','uom'].includes(k);
-            return <TextField key={k} size="small" label={k.replaceAll('_', ' ')} value={item[key]} disabled={busy || immutable}
+            return <TextField key={k} fullWidth label={k.split('_').map(word => word === 'uom' || word === 'hs' ? word.toUpperCase() : word.charAt(0).toUpperCase() + word.slice(1)).join(' ')} value={item[key]} disabled={busy || immutable}
               onChange={e => setValue(v => ({ ...v, items: v.items.map((i, n) => n === index ? { ...i, [key]: e.target.value } : i) }))} />;
           })}
         </Box>
       </Box>)}
-      <Button onClick={() => setValue(v => ({ ...v, items: [...v.items, line()] }))} disabled={busy || value.items.length >= 1000}>Add item</Button>
+      <Button variant="outlined" startIcon={<Add />} sx={{ alignSelf: 'flex-start', textTransform: 'none' }} onClick={() => setValue(v => ({ ...v, items: [...v.items, line()] }))} disabled={busy || value.items.length >= 1000}>Add item</Button>
     </Stack></DialogContent>
-    <DialogActions><Button onClick={onClose} disabled={busy}>Cancel</Button><Button variant="contained" onClick={save} disabled={busy || !value.wms_id}>{busy ? 'Saving…' : 'Save receipt'}</Button></DialogActions>
+    <DialogActions sx={{ px: 3, py: 2 }}><Button startIcon={<Close />} sx={{ textTransform: 'none' }} onClick={onClose} disabled={busy}>Cancel</Button><Button variant="contained" color="primary" startIcon={busy ? <CircularProgress size={20} /> : <Save />} sx={{ textTransform: 'none', borderRadius: 2, px: 3 }} onClick={save} disabled={busy || !value.wms_id}>{busy ? 'Saving…' : 'Save receipt'}</Button></DialogActions>
   </Dialog>;
 }
 
