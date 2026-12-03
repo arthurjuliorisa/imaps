@@ -1,6 +1,7 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
-import { Alert, Button, Dialog, DialogActions, DialogContent, DialogTitle, Stack, Typography } from '@mui/material';
+import { Alert, Button, Dialog, DialogActions, DialogContent, DialogTitle, IconButton, Stack, Tooltip, Typography } from '@mui/material';
+import { InfoOutlined } from '@mui/icons-material';
 import type { ReceiptDTO } from '@/lib/capital-goods-incoming/contracts';
 import type { CapitalGoodsTransaction } from '@/types/transaction';
 import { useToast } from '@/app/components/ToastProvider';
@@ -9,7 +10,7 @@ import { ReceiptDialog, ReceiptDetails } from './ReceiptDialog';
 export function receiptTuple(row: CapitalGoodsTransaction) {
   const match = /^IN-([1-9]\d*)-/.exec(row.id);
   const ref = (row as CapitalGoodsTransaction & { wmsId?: string }).wmsId;
-  if (!match || !ref || !row.docDate) return null;
+  if (row.transactionType !== 'IN' || !match || !ref || !row.docDate) return null;
   return { id: Number(match[1]), incoming_date: String(row.docDate).slice(0, 10), reference: ref };
 }
 export function useReceiptStatuses(rows: CapitalGoodsTransaction[], revision: number) {
@@ -29,6 +30,10 @@ export function useReceiptStatuses(rows: CapitalGoodsTransaction[], revision: nu
 export function ReceiptStatus({ value, onSuccess }: { value?: ReceiptDTO; onSuccess: () => void }) {
   const toast = useToast(); const [open, setOpen] = useState(false); const [editing, setEditing] = useState(false); const [confirm, setConfirm] = useState<'submit' | 'send' | null>(null); const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [blocked, setBlocked] = useState(false); const [uncertain, setUncertain] = useState(false); const inFlight = useRef(false);
   if (!value) return null;
+  const label = `Local IN receipt status: Stock ${value.stock} · ${value.locked ? 'Locked' : 'Open'} · INSW ${value.send}`;
+  const color = value.stock === 'FAILED' || ['REJECTED', 'PREP_FAILED'].includes(value.send) ? 'error'
+    : value.reason || value.stock === 'PENDING' || ['CLAIMED', 'FROZEN', 'ARMED', 'UNKNOWN', 'REPAIR_NEEDED'].includes(value.send) ? 'warning'
+    : value.send === 'SUCCESS' || value.locked ? 'success' : 'primary';
   const run = async (action: 'submit' | 'send' | 'stock-retry') => {
     if (inFlight.current || uncertain || blocked && action !== 'stock-retry') return;
     inFlight.current = true; setBusy(true); setError('');
@@ -49,7 +54,11 @@ export function ReceiptStatus({ value, onSuccess }: { value?: ReceiptDTO; onSucc
     }
   };
   return <>
-    <Button size="small" onClick={() => { setOpen(true); if (!blocked) setError(''); }}>{value.stock} / {value.locked ? 'Locked' : 'Open'} / {value.send}</Button>
+    <Tooltip title={label}>
+      <IconButton size="small" color={color} aria-label={label} onClick={() => { setOpen(true); if (!blocked) setError(''); }}>
+        <InfoOutlined fontSize="small" />
+      </IconButton>
+    </Tooltip>
     <Dialog open={open} onClose={busy ? undefined : () => setOpen(false)} maxWidth="md" fullWidth><DialogTitle>{value.reference}</DialogTitle>
       <DialogContent><Stack spacing={2} sx={{ textAlign: 'left' }}>
         <Typography>Saved v{value.version} · Stock {value.stock} · {value.locked ? 'Locked' : 'Open'} · INSW {value.send}</Typography>

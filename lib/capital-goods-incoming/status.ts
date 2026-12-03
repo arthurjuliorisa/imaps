@@ -3,7 +3,7 @@ import { resolveInswCompanyConfig } from '../config/insw-company-config';
 import { fail, type Actor, type Scope, type Control, type ReceiptDTO } from './contracts';
 import { gates } from './auth';
 import { sourceInput, type Owned } from './repository';
-import { sqlFold, foldedReference } from './namespace';
+import { sqlFold } from './namespace';
 export function project(o: Owned, scope: Scope, actor: Actor, active: boolean, conflict: boolean, trackingStatus?: string, businessEligible = true): ReceiptDTO {
   const c = o.control; const gate = gates(actor.company);
   const legacy = o.items.some(i => i.item_type === 'HIBE');
@@ -59,19 +59,40 @@ export async function statusBatch(db: PrismaClient, actor: Actor, scopes: Scope[
     for (const item of snapshots) { const key = JSON.stringify([item.item_code, item.uom]); const group = stockTypes.get(key) ?? new Set<string>(); group.add(item.item_type); stockTypes.set(key, group); }
     const trackingIds = controls.flatMap(c => c.tracking_log_id === null ? [] : [c.tracking_log_id]);
     const logs = trackingIds.length ? await tx.insw_tracking_log.findMany({ where: { id: { in: trackingIds }, company_code: actor.company, transaction_type: 'capital_goods_in' }, select: { id: true, insw_status: true, transaction_id: true, wms_id: true, metadata: true } }) : [];
+    // Normalize large histories once per batch; correlated payload scans can exceed the transaction deadline.
     const conflicts = await tx.$queryRaw<{ id: number; date: string; conflict: boolean }[]>(Prisma.sql`
-      WITH p AS (SELECT * FROM jsonb_to_recordset(${JSON.stringify(unique)}::jsonb) AS x(id int, date text, reference text))
+      WITH p AS MATERIALIZED (
+        SELECT x.*, ${sqlFold(Prisma.sql`x.reference`)} AS folded_reference
+        FROM jsonb_to_recordset(${JSON.stringify(unique)}::jsonb) AS x(id int, date text, reference text)
+      ), w_matches AS MATERIALIZED (
+        SELECT ${sqlFold(Prisma.sql`w.wms_id`)} AS reference,
+          ${sqlFold(Prisma.sql`w.wms_request_payload->>'wms_id'`)} AS payload_reference
+        FROM wms_transmission_logs w
+        WHERE (w.company_code = ${actor.company} OR w.company_code IS NULL OR w.wms_request_payload->>'company_code' = ${String(actor.company)})
+          AND (${sqlFold(Prisma.sql`w.wms_id`)} IN (SELECT folded_reference FROM p)
+            OR ${sqlFold(Prisma.sql`w.wms_request_payload->>'wms_id'`)} IN (SELECT folded_reference FROM p))
+      ), t_matches AS MATERIALIZED (
+        SELECT t.id, t.transaction_id, t.transaction_type,
+          ${sqlFold(Prisma.sql`t.wms_id`)} AS reference,
+          ${sqlFold(Prisma.sql`t.metadata->>'reference'`)} AS metadata_reference,
+          ARRAY(SELECT ${sqlFold(Prisma.sql`value #>> '{}'`)}
+            FROM jsonb_path_query(t.insw_request_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan') v(value)) AS payload_references
+        FROM insw_tracking_log t WHERE t.company_code = ${actor.company}
+          AND (${sqlFold(Prisma.sql`t.wms_id`)} IN (SELECT folded_reference FROM p)
+            OR ${sqlFold(Prisma.sql`t.metadata->>'reference'`)} IN (SELECT folded_reference FROM p)
+            OR t.transaction_type IN ('incoming','capital_goods_in') AND t.transaction_id IN (SELECT id FROM p)
+            OR ARRAY(SELECT ${sqlFold(Prisma.sql`value #>> '{}'`)}
+              FROM jsonb_path_query(t.insw_request_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan') v(value)) && ARRAY(SELECT folded_reference FROM p))
+      )
       SELECT p.id, p.date,
-        EXISTS(SELECT 1 FROM wms_transmission_logs w WHERE (w.company_code = ${actor.company} OR w.company_code IS NULL OR w.wms_request_payload->>'company_code' = ${String(actor.company)})
-          AND (${sqlFold(Prisma.sql`w.wms_id`)} = ${sqlFold(Prisma.sql`p.reference`)} OR ${sqlFold(Prisma.sql`w.wms_request_payload->>'wms_id'`)} = ${sqlFold(Prisma.sql`p.reference`)}))
+        EXISTS(SELECT 1 FROM w_matches w WHERE w.reference = p.folded_reference OR w.payload_reference = p.folded_reference)
         OR EXISTS(SELECT 1 FROM insw_queue_cycle q WHERE q.company_code = ${actor.company} AND q.operation = 'INCOMING'
-          AND (${sqlFold(Prisma.sql`q.wms_reference`)} = ${sqlFold(Prisma.sql`p.reference`)} OR q.wms_reference IS NULL
-            OR ${sqlFold(Prisma.sql`q.frozen_payload#>>'{data,0,dokumenKegiatan,0,nomorDokKegiatan}'`)} = ${sqlFold(Prisma.sql`p.reference`)}
-            OR EXISTS(SELECT 1 FROM jsonb_path_query(q.frozen_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan') v(value) WHERE ${sqlFold(Prisma.sql`value #>> '{}'`)} = ${sqlFold(Prisma.sql`p.reference`)})))
-        OR EXISTS(SELECT 1 FROM insw_tracking_log t WHERE t.company_code = ${actor.company}
-          AND (${sqlFold(Prisma.sql`t.wms_id`)} = ${sqlFold(Prisma.sql`p.reference`)} OR t.transaction_type IN ('incoming','capital_goods_in') AND t.transaction_id = p.id
-            OR ${sqlFold(Prisma.sql`t.metadata->>'reference'`)} = ${sqlFold(Prisma.sql`p.reference`)}
-            OR EXISTS(SELECT 1 FROM jsonb_path_query(t.insw_request_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan') v(value) WHERE ${sqlFold(Prisma.sql`value #>> '{}'`)} = ${sqlFold(Prisma.sql`p.reference`)}))
+          AND (${sqlFold(Prisma.sql`q.wms_reference`)} = p.folded_reference OR q.wms_reference IS NULL
+            OR ${sqlFold(Prisma.sql`q.frozen_payload#>>'{data,0,dokumenKegiatan,0,nomorDokKegiatan}'`)} = p.folded_reference
+            OR EXISTS(SELECT 1 FROM jsonb_path_query(q.frozen_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan') v(value) WHERE ${sqlFold(Prisma.sql`value #>> '{}'`)} = p.folded_reference)))
+        OR EXISTS(SELECT 1 FROM t_matches t
+          WHERE (t.reference = p.folded_reference OR t.transaction_type IN ('incoming','capital_goods_in') AND t.transaction_id = p.id
+            OR t.metadata_reference = p.folded_reference OR p.folded_reference = ANY(t.payload_references))
           AND NOT EXISTS(SELECT 1 FROM capital_goods_incoming_controls c WHERE c.company_code = ${actor.company} AND c.incoming_good_id = p.id AND c.incoming_date = p.date::date AND c.tracking_log_id = t.id)) AS conflict
       FROM p`);
     const controlMap = new Map(controls.map(c => [`${c.incoming_good_id}/${c.incoming_date.toISOString().slice(0,10)}`, c]));

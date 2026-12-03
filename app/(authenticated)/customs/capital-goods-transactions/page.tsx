@@ -59,8 +59,6 @@ export default function CapitalGoodsTransactionsPage() {
   const [deleting, setDeleting] = useState(false);
 
   const columns: GridColDef[] = [
-    { field: 'localIncoming', headerName: 'Local IN status', width: 270, sortable: false,
-      renderCell: params => { const t = receiptTuple(params.row); return t ? <ReceiptStatus value={incomingStatus.receipts.get(`${t.id}/${t.incoming_date}/${t.reference}`)} onSuccess={() => { setIncomingRevision(v => v + 1); fetchData(); }} /> : null; } },
     {
       field: 'no',
       headerName: 'No',
@@ -185,6 +183,10 @@ export default function CapitalGoodsTransactionsPage() {
       headerAlign: 'center',
       renderCell: (params: GridRenderCellParams) => (
         <Box sx={{ display: 'flex', gap: 1 }}>
+          {(() => {
+            const t = receiptTuple(params.row);
+            return t ? <ReceiptStatus value={incomingStatus.receipts.get(`${t.id}/${t.incoming_date}/${t.reference}`)} onSuccess={() => { setIncomingRevision(v => v + 1); fetchData(); }} /> : null;
+          })()}
           {isAdmin && params.row.transactionType === 'OUT' && (
             <>
               <Tooltip title="Edit">
