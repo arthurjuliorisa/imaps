@@ -8,5 +8,5 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     const scope = scopeFrom(actor.company, id, body);
     assertGate(actor.company);
     return Response.json(await recoverStock(prisma, scope, expectedVersion(body.version)));
-  } catch (error) { return errorResponse(error); }
+  } catch (error) { return errorResponse(error, '[id]/stock-retry'); }
 }

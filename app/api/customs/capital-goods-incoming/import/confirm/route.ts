@@ -5,5 +5,5 @@ export async function POST(request: Request) {
   try { const actor = await authorize(request, 'create'); assertGate(actor.company);
     const { buffer, reviewed } = await confirmWorkbookRequest(request);
     return Response.json(await confirmWorkbook(prisma, actor, buffer, reviewed));
-  } catch (error) { return errorResponse(error); }
+  } catch (error) { return errorResponse(error, 'import/confirm'); }
 }

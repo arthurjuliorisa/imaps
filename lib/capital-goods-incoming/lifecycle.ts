@@ -1,6 +1,6 @@
 import type { PrismaClient } from '@prisma/client';
 import { assertGate } from './auth';
-import { fail, type Actor, type ReceiptInput, type Scope } from './contracts';
+import { fail, ReceiptError, type Actor, type ReceiptInput, type Scope } from './contracts';
 import { validateReceipt, editableInput } from './validation';
 import { assertReferencesUnused } from './namespace';
 import { insertReceipts, transaction, validateMasters, readOwned, sourceInput, headerData, itemTuple, itemData } from './repository';
@@ -30,7 +30,10 @@ export async function saveReceipts(db: PrismaClient, actor: Actor, raw: unknown[
   assertGate(actor.company);
   if (!actor.grants.canView || !actor.grants.canCreate) fail('FORBIDDEN', 403);
   if (!raw.length || raw.length > 100) fail('RECEIPT_GROUP_LIMIT', 400);
-  const values = raw.map(r => validateReceipt(r, actor.company));
+  const values = raw.map((r, index) => {
+    try { return validateReceipt(r, actor.company); }
+    catch (error) { if (error instanceof ReceiptError) fail(error.code, error.status, { ...error.context, receipt: index + 1 }); throw error; }
+  });
   if (values.flatMap(v => v.items).length > 1000 || values.some(v => v.items.some(i => i.id !== undefined))) fail('INVALID_NEW_ITEMS', 400);
   if (new Set(values.map(v => v.wms_id)).size !== values.length) fail('DUPLICATE_REFERENCE', 400);
   try { return await transaction(db, async tx => {

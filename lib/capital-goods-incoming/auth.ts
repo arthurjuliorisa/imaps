@@ -1,7 +1,7 @@
 import type { Session } from 'next-auth';
 import { checkAuth } from '../api-auth';
 import { resolveMenuGrants } from '../menu-auth';
-import { fail, ReceiptError, type Actor, type Grants } from './contracts';
+import { fail, type Actor, type Grants } from './contracts';
 export type Action = 'view' | 'create' | 'edit' | 'submit' | 'send';
 export function allowed(g: Grants, action: Action): boolean {
   return g.canView && (action === 'view' || (action === 'create' ? g.canCreate : action === 'edit' ? g.canEdit : g.canCreate && g.canEdit));
@@ -32,7 +32,4 @@ export async function authorize(request: Request, action: Action): Promise<Actor
   if (!allowed(grants, action)) fail('FORBIDDEN', 403);
   return { company, user: String(session.user.id), grants };
 }
-export function errorResponse(error: unknown): Response {
-  return Response.json({ success: false, code: error instanceof ReceiptError ? error.code : 'REVIEW_REQUIRED' },
-    { status: error instanceof ReceiptError ? error.status : 500 });
-}
+export { errorResponse } from './error-response';

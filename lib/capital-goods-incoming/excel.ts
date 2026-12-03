@@ -1,9 +1,10 @@
 import ExcelJS from 'exceljs';
+import JSZip from 'jszip'; // Already installed by ExcelJS; used only for namespace compatibility.
 import { SaxesParser } from 'saxes';
 import { createInflateRaw } from 'node:zlib';
 import { Readable } from 'node:stream';
 import type { PrismaClient } from '@prisma/client';
-import { fail, type Actor } from './contracts';
+import { fail, ReceiptError, type Actor } from './contracts';
 import { validateReceipt, editableInput } from './validation';
 import { previewReferences } from './namespace';
 import { validateMasters } from './repository';
@@ -14,6 +15,35 @@ const unzipper = require('unzipper') as { Open: { buffer(b: Buffer): Promise<{ f
 export const columns = ['group', 'incoming_date', 'owner', 'customs_document_type', 'ppkek_number', 'customs_registration_date',
   'incoming_evidence_number', 'invoice_number', 'invoice_date', 'shipper_name', 'item_type', 'item_code', 'item_name', 'hs_code', 'uom', 'qty', 'currency', 'amount'] as const;
 export const limits = { compressed: 20 * 1024 * 1024, inflated: 40 * 1024 * 1024, entries: 200, rows: 1000, groups: 100, cells: 25000 };
+const spreadsheetNamespace = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+const escapeXml = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/\r/g, '&#13;').replace(/\n/g, '&#10;').replace(/\t/g, '&#9;');
+/** ExcelJS matches literal element names. Normalize only SpreadsheetML element
+ * prefixes, using resolved namespaces; never replace prefixes in cell values. */
+export function excelCompatibleXml(xml: string): string | null {
+  if (!/<\/?[^!?/\s>]+:/.test(xml)) return null;
+  const parser = new SaxesParser({ xmlns: true });
+  const output: string[] = []; const defaults: string[] = []; let changed = false;
+  parser.on('doctype', () => fail('FORMULA_OR_EXTERNAL_LINK', 400));
+  parser.on('error', () => fail('INVALID_WORKBOOK_XML', 400));
+  parser.on('opentag', tag => {
+    const name = tag.uri === spreadsheetNamespace ? tag.local : tag.name;
+    if (name !== tag.name) changed = true;
+    const attributes = Object.values(tag.attributes).map(a => [a.name, a.value]);
+    let defaultNamespace = tag.attributes.xmlns?.value ?? defaults[defaults.length - 1] ?? '';
+    if (!name.includes(':') && defaultNamespace !== tag.uri) {
+      const declaration = attributes.find(a => a[0] === 'xmlns');
+      if (declaration) declaration[1] = tag.uri; else attributes.push(['xmlns', tag.uri]);
+      defaultNamespace = tag.uri;
+    }
+    defaults.push(defaultNamespace);
+    output.push(`<${name}${attributes.map(([key, value]) => ` ${key}="${escapeXml(value)}"`).join('')}>`);
+  });
+  parser.on('closetag', tag => { output.push(`</${tag.uri === spreadsheetNamespace ? tag.local : tag.name}>`); defaults.pop(); });
+  parser.on('text', value => output.push(defaults.length ? escapeXml(value) : value));
+  parser.on('cdata', value => output.push(escapeXml(value)));
+  parser.write(xml).close();
+  return changed ? output.join('') : null;
+}
 export async function inspectZip(buffer: Buffer, maxInflated = limits.inflated) {
   if (!buffer.length || buffer.length > limits.compressed) fail('WORKBOOK_COMPRESSED_LIMIT', 400);
   let end = buffer.length - 22;
@@ -24,6 +54,7 @@ export async function inspectZip(buffer: Buffer, maxInflated = limits.inflated) 
   const directory = await unzipper.Open.buffer(buffer);
   if (directory.files.length !== buffer.readUInt16LE(end + 10) || directory.files.length > limits.entries) fail('ZIP_ENTRY_LIMIT', 400);
   let inflated = 0; let cells = 0; let sheets = 0;
+  const normalizedParts: { path: string; xml: string }[] = [];
   const names = new Set<string>();
   for (const entry of directory.files) {
     const name = entry.path.toLowerCase();
@@ -67,22 +98,43 @@ export async function inspectZip(buffer: Buffer, maxInflated = limits.inflated) 
         if (worksheet && local === 'row' && (!/^[1-9]\d*$/.test(attributes.r ?? '') || Number(attributes.r) > limits.rows + 1)) fail('WORKBOOK_CELL_OR_ROW_LIMIT', 400);
       });
       parser.write(xml).close();
+      const compatible = excelCompatibleXml(xml);
+      if (compatible !== null) normalizedParts.push({ path: entry.path, xml: compatible });
     }
   }
   if (sheets !== 1) fail('ONE_DATA_SHEET_REQUIRED', 400);
-  return { inflated, entries: directory.files.length, cells };
+  return { inflated, entries: directory.files.length, cells, normalizedParts };
+}
+function cellContext(field: string | undefined, value: unknown, context: NonNullable<ReceiptError['context']> = {}) {
+  const index = columns.findIndex(column => column === field);
+  // Echo only bounded code/date/numeric values from this workbook, never names or document identifiers.
+  const echo = field && ['group','incoming_date','owner','customs_document_type','customs_registration_date','invoice_date','item_type','item_code','hs_code','uom','qty','currency','amount'].includes(field);
+  const display = typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' ? String(value)
+    : value instanceof Date && !Number.isNaN(value.getTime()) ? value.toISOString() : value == null ? '' : '(non-text cell)';
+  return { ...context, ...(field ? { field } : {}), ...(index >= 0 ? { column: String.fromCharCode(65 + index) } : {}),
+    ...(echo ? { value: display.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 80) } : {}) };
+}
+function workbookContext(parsed: { rowValues: Map<number, Record<string, string>> }, row: number, context?: ReceiptError['context']) {
+  return cellContext(context?.field, context?.field ? parsed.rowValues.get(row)?.[context.field] : undefined, context);
 }
 export async function readWorkbook(buffer: Buffer) {
-  await inspectZip(buffer); // Actual streamed inflation before ExcelJS allocates workbook objects.
+  const { normalizedParts } = await inspectZip(buffer); // Safety checks apply to the original bytes first.
+  let compatible = buffer;
+  if (normalizedParts.length) {
+    const zip = await JSZip.loadAsync(buffer);
+    for (const part of normalizedParts) zip.file(part.path, part.xml);
+    compatible = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  }
   const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(buffer as unknown as Parameters<typeof workbook.xlsx.load>[0]);
+  await workbook.xlsx.load(compatible as unknown as Parameters<typeof workbook.xlsx.load>[0]);
   if (workbook.worksheets.length !== 1) fail('ONE_DATA_SHEET_REQUIRED', 400);
   const sheet = workbook.worksheets[0];
   if (sheet.state !== 'visible') fail('HIDDEN_DATA_SHEET', 400);
   const header = sheet.getRow(1).values as ExcelJS.CellValue[];
   if (columns.some((name, n) => header[n + 1] !== name)) fail('INVALID_WORKBOOK_COLUMNS', 400);
   const groups = new Map<string, { header: Record<string, unknown>; items: Record<string, unknown>[]; rows: number[] }>();
-  let rows = 0; let cells = 0; const errors: { row: number; code: string }[] = [];
+  const rowValues = new Map<number, Record<string, string>>();
+  let rows = 0; let cells = 0; const errors: { row: number; code: string; group?: string; context?: ReceiptError['context'] }[] = [];
   sheet.eachRow((row, index) => {
     row.eachCell(cell => { cells++; if (cell.type === ExcelJS.ValueType.Formula || cell.type === ExcelJS.ValueType.Hyperlink || cell.type === ExcelJS.ValueType.Error) fail('UNSAFE_CELL', 400); });
     if (index === 1) return;
@@ -90,20 +142,24 @@ export async function readWorkbook(buffer: Buffer) {
     const values: Record<string, string> = {};
     for (let n = 0; n < columns.length; n++) {
       const value = row.getCell(n + 1).value;
-      if (value !== null && typeof value !== 'string') { errors.push({ row: index, code: 'TEXT_CELLS_REQUIRED' }); return; }
+      if (value !== null && typeof value !== 'string') { errors.push({ row: index, group: values.group, code: 'TEXT_CELLS_REQUIRED', context: cellContext(columns[n], value) }); return; }
       values[columns[n]] = (value ?? '').trim();
     }
-    if (!values.group || values.group.length > 100 || row.cellCount > columns.length) { errors.push({ row: index, code: 'INVALID_GROUP_OR_COLUMNS' }); return; }
+    rowValues.set(index, values);
+    if (!values.group || values.group.length > 100 || row.cellCount > columns.length) { errors.push({ row: index, code: 'INVALID_GROUP_OR_COLUMNS', context: cellContext('group', values.group) }); return; }
     const { group, item_type, item_code, item_name, hs_code, uom, qty, currency, amount, ...h } = values;
     const hValue = { ...h, owner: Number(h.owner), invoice_number: h.invoice_number || null, invoice_date: h.invoice_date || null };
     const prior = groups.get(group);
-    if (prior && JSON.stringify(prior.header) !== JSON.stringify(hValue)) { errors.push({ row: index, code: 'GROUP_HEADER_MISMATCH' }); return; }
+    if (prior && JSON.stringify(prior.header) !== JSON.stringify(hValue)) {
+      const field = Object.keys(hValue).find(key => prior.header[key] !== (hValue as Record<string, unknown>)[key]);
+      errors.push({ row: index, group, code: 'GROUP_HEADER_MISMATCH', context: cellContext(field, field ? values[field] : undefined) }); return;
+    }
     const receipt: { header: Record<string, unknown>; items: Record<string, unknown>[]; rows: number[] } = prior ?? { header: hValue, items: [], rows: [] };
     receipt.items.push({ item_type, item_code, item_name, hs_code: hs_code || null, uom, qty, currency, amount }); receipt.rows.push(index); groups.set(group, receipt);
     if (groups.size > limits.groups) fail('RECEIPT_GROUP_LIMIT', 400);
   });
   if (!rows) fail('EMPTY_WORKBOOK', 400);
-  return { groups, errors, workbookHash: sha256(buffer.toString('base64')) };
+  return { groups, errors, rowValues, workbookHash: sha256(buffer.toString('base64')) };
 }
 export async function previewWorkbook(db: PrismaClient, actor: Actor, buffer: Buffer) {
   const parsed = await readWorkbook(buffer);
@@ -111,19 +167,29 @@ export async function previewWorkbook(db: PrismaClient, actor: Actor, buffer: Bu
   const dates = groups.map(([, g]) => String(g.header.incoming_date));
   // Invalid dates never reach SQL casts.
   const { realDate, jakartaToday } = await import('./validation');
-  if (dates.some(d => !realDate(d) || d > jakartaToday())) fail('INVALID_DATES', 400);
-  const refs = await previewReferences(db, actor.company, dates);
+  const invalidDate = dates.findIndex(d => !realDate(d) || d > jakartaToday());
+  if (invalidDate >= 0) fail('INVALID_DATES', 400, cellContext('incoming_date', dates[invalidDate], { receipt: invalidDate + 1, row: groups[invalidDate][1].rows[0], group: groups[invalidDate][0] }));
+  const refs = dates.length ? await previewReferences(db, actor.company, dates) : [];
   const receipts: { group: string; reference: string; receipt: ReturnType<typeof editableInput>; rows: number[] }[] = [];
   for (let n = 0; n < groups.length; n++) {
     const [group, value] = groups[n];
     try {
       const v = validateReceipt({ ...value.header, wms_id: refs[n], items: value.items }, actor.company);
       receipts.push({ group, reference: refs[n], receipt: editableInput(v), rows: value.rows });
-    } catch { parsed.errors.push(...value.rows.map(row => ({ row, code: 'INVALID_RECEIPT' }))); }
+    } catch (error) {
+      if (!(error instanceof ReceiptError)) throw error;
+      const rows = error.context?.item ? [value.rows[error.context.item - 1]] : value.rows;
+      parsed.errors.push(...rows.map(row => ({ row, group, code: error.code, context: workbookContext(parsed, row, error.context) })));
+    }
   }
   if (!parsed.errors.length) {
     try { await db.$transaction(tx => validateMasters(tx, actor.company, receipts.map(r => validateReceipt(r.receipt, actor.company)))); }
-    catch { parsed.errors.push({ row: 0, code: 'MASTER_VALIDATION_FAILED' }); }
+    catch (error) {
+      if (!(error instanceof ReceiptError)) throw error;
+      const receipt = error.context?.receipt ? receipts[error.context.receipt - 1] : undefined;
+      const rows = receipt ? (error.context?.item ? [receipt.rows[error.context.item - 1]] : receipt.rows) : [0];
+      parsed.errors.push(...rows.map(row => ({ row, group: receipt?.group, code: error.code, context: workbookContext(parsed, row, error.context) })));
+    }
   }
   return { workbookHash: parsed.workbookHash, receipts, errors: parsed.errors };
 }
@@ -133,7 +199,13 @@ export async function confirmWorkbook(db: PrismaClient, actor: Actor, buffer: Bu
   const fixed = new Map(reviewed.groups.map(g => [g.group, g.reference]));
   if (fixed.size !== parsed.groups.size) fail('WORKBOOK_PREVIEW_CHANGED');
   const raw = [...parsed.groups].map(([group, value]) => ({ ...value.header, wms_id: fixed.get(group), items: value.items }));
-  return saveReceipts(db, actor, raw); // Exact reviewed IDs, inserts only; no reallocation.
+  try { return await saveReceipts(db, actor, raw); } // Exact reviewed IDs, inserts only; no reallocation.
+  catch (error) {
+    if (!(error instanceof ReceiptError) || !error.context?.receipt) throw error;
+    const [group, value] = [...parsed.groups][error.context.receipt - 1];
+    const row = value.rows[(error.context.item ?? 1) - 1];
+    fail(error.code, error.status, { ...workbookContext(parsed, row, error.context), row, group });
+  }
 }
 export async function workbookTemplate() {
   const book = new ExcelJS.Workbook(); const sheet = book.addWorksheet('Capital Goods IN');

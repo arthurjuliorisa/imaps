@@ -1,18 +1,19 @@
 'use client';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, Box, Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, Stack, TextField, Typography } from '@mui/material';
 import { alpha } from '@mui/material/styles';
 import { Add, Close, Save } from '@mui/icons-material';
 import { useToast } from '@/app/components/ToastProvider';
+import { errorMessage, readResult, requestMessage, uncertainRequest } from '@/lib/capital-goods-incoming/error-messages';
 import type { ReceiptDTO } from '@/lib/capital-goods-incoming/contracts';
 import { INCOMING_CUSTOMS_TYPES } from '@/lib/validators/constants/customs-document-types';
 const line = () => ({ item_type: 'HIBE-M', item_code: '', item_name: '', hs_code: '', uom: '', qty: '', currency: 'IDR', amount: '' });
 const initial = () => ({ wms_id: '', incoming_date: new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Jakarta' }).format(new Date()), owner: '',
   customs_document_type: 'N', ppkek_number: 'N', customs_registration_date: 'N', incoming_evidence_number: '', invoice_number: '', invoice_date: '', shipper_name: '', items: [line()] });
 export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boolean; onClose: () => void; onSuccess: () => void; receipt?: ReceiptDTO }) {
-  const toast = useToast(); const [value, setValue] = useState(initial); const [busy, setBusy] = useState(false); const [error, setError] = useState('');
+  const toast = useToast(); const [value, setValue] = useState(initial); const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [uncertain, setUncertain] = useState(false); const inFlight = useRef(false);
   useEffect(() => {
-    if (!open) return;
+    if (!open || uncertain) return;
     setError('');
     if (receipt) {
       const r = receipt.receipt;
@@ -20,17 +21,20 @@ export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boo
         customs_registration_date: r.is_non_facility ? 'N' : r.customs_registration_date ?? '', invoice_number: r.invoice_number ?? '', invoice_date: r.invoice_date ?? '',
         items: r.items.map(i => ({ ...i, hs_code: i.hs_code ?? '' })) });
     } else setValue(initial());
-  }, [open, receipt]);
+  }, [open, uncertain]);
   const preview = async () => {
-    setBusy(true); setError('');
+    if (inFlight.current || uncertain) return;
+    inFlight.current = true; setBusy(true); setError('');
     try {
       const response = await fetch('/api/customs/capital-goods-incoming/preview-reference', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dates: [value.incoming_date] }) });
-      const result = await response.json(); if (!response.ok) throw new Error(result.code || 'Reference preview failed');
+      const result = await readResult(response, 'reference');
       setValue(v => ({ ...v, wms_id: result.references[0] }));
-    } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+    } catch (e) { setError(requestMessage(e, 'reference')); } finally { setBusy(false); inFlight.current = false; }
   };
   const save = async () => {
-    setBusy(true); setError('');
+    if (inFlight.current || uncertain) return;
+    inFlight.current = true; setBusy(true); setError('');
+    let saved = false;
     try {
       const payload = { wms_id: value.wms_id, incoming_date: value.incoming_date, owner: Number(value.owner), customs_document_type: value.customs_document_type,
         ppkek_number: value.ppkek_number, customs_registration_date: value.customs_registration_date, incoming_evidence_number: value.incoming_evidence_number,
@@ -39,9 +43,12 @@ export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boo
       const response = await fetch(receipt ? `/api/customs/capital-goods-incoming/${receipt.id}` : '/api/customs/capital-goods-incoming', {
         method: receipt ? 'PATCH' : 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(receipt ? { incoming_date: receipt.date, reference: receipt.reference, version: receipt.version, receipt: payload } : payload) });
-      const result = await response.json(); if (!response.ok) throw new Error(result.code || 'Save failed');
+      await readResult(response, receipt ? 'edit' : 'save'); saved = true;
       toast.success(`${value.wms_id}: saved. Check stock status before Send.`); onSuccess(); onClose();
-    } catch (e) { setError((e as Error).message); toast.error((e as Error).message); } finally { setBusy(false); }
+    } catch (e) {
+      const message = saved ? `Receipt saved. ${errorMessage('status')}` : requestMessage(e, receipt ? 'edit' : 'save'); setError(message); toast.error(message);
+      if (saved || uncertainRequest(e)) setUncertain(true);
+    } finally { setBusy(false); inFlight.current = false; }
   };
   const field = (key: keyof Omit<typeof value, 'items'>, label: string, immutable = false) => <TextField key={key} fullWidth label={label} value={value[key]} disabled={busy || !!receipt && immutable}
     onChange={e => setValue(v => ({ ...v, [key]: e.target.value, ...(key === 'incoming_date' ? { wms_id: '' } : {}) }))} />;
@@ -77,7 +84,7 @@ export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boo
       </Box>)}
       <Button variant="outlined" startIcon={<Add />} sx={{ alignSelf: 'flex-start', textTransform: 'none' }} onClick={() => setValue(v => ({ ...v, items: [...v.items, line()] }))} disabled={busy || value.items.length >= 1000}>Add item</Button>
     </Stack></DialogContent>
-    <DialogActions sx={{ px: 3, py: 2 }}><Button startIcon={<Close />} sx={{ textTransform: 'none' }} onClick={onClose} disabled={busy}>Cancel</Button><Button variant="contained" color="primary" startIcon={busy ? <CircularProgress size={20} /> : <Save />} sx={{ textTransform: 'none', borderRadius: 2, px: 3 }} onClick={save} disabled={busy || !value.wms_id}>{busy ? 'Saving…' : 'Save receipt'}</Button></DialogActions>
+    <DialogActions sx={{ px: 3, py: 2 }}>{uncertain && <Button onClick={onSuccess} disabled={busy}>Refresh saved receipts</Button>}<Button startIcon={<Close />} sx={{ textTransform: 'none' }} onClick={onClose} disabled={busy}>Cancel</Button><Button variant="contained" color="primary" startIcon={busy ? <CircularProgress size={20} /> : <Save />} sx={{ textTransform: 'none', borderRadius: 2, px: 3 }} onClick={save} disabled={busy || uncertain || !value.wms_id}>{busy ? 'Saving…' : 'Save receipt'}</Button></DialogActions>
   </Dialog>;
 }
 

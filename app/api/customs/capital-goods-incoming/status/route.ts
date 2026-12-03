@@ -7,5 +7,5 @@ export async function POST(request: Request) {
     if (!Array.isArray(tuples) || tuples.length > 100) fail('BATCH_LIMIT', 400);
     const scopes = tuples.map((t: { id: unknown; incoming_date: unknown; reference: unknown }) => scopeFrom(actor.company, String(t.id), t));
     return Response.json(await statusBatch(prisma, actor, scopes));
-  } catch (error) { return errorResponse(error); }
+  } catch (error) { return errorResponse(error, 'status'); }
 }

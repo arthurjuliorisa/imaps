@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import ExcelJS from 'exceljs';
-import { inspectZip, readWorkbook, workbookTemplate, columns, confirmWorkbook, limits } from '../lib/capital-goods-incoming/excel';
+import { inspectZip, readWorkbook, workbookTemplate, columns, confirmWorkbook, limits, excelCompatibleXml, previewWorkbook } from '../lib/capital-goods-incoming/excel';
 import { allowed, authorize, assertOrigin, gates } from '../lib/capital-goods-incoming/auth';
 import type { Actor } from '../lib/capital-goods-incoming/contracts';
 const JSZip = require('jszip');
@@ -60,4 +60,41 @@ test('bounded confirm body retains all 100 reviewed IDs without relying on HTTP 
 });
 test('XML entity encoding cannot hide an external relationship from preflight',async()=>{
  await assert.rejects(inspectZip(await mutate(zip=>zip.file('xl/_rels/book.xml.rels','<Relationships><Relationship TargetMode="Exter&#110;al"/></Relationships>'))),/FORMULA_OR_EXTERNAL_LINK/);
+});
+
+async function prefixedWorkbook() {
+ const book=new ExcelJS.Workbook();await book.xlsx.load(await workbookTemplate());
+ book.worksheets[0].getCell('M2').value='Literal <x:v> & "name"';
+ const zip=await JSZip.loadAsync(await book.xlsx.writeBuffer());
+ for(const name of ['xl/workbook.xml','xl/styles.xml','xl/sharedStrings.xml','xl/worksheets/sheet1.xml']){
+  const xml=await zip.file(name).async('string');
+  zip.file(name,xml.replace('xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"','xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"').replace(/<(\/?)([A-Za-z][A-Za-z0-9]*)(?=[\s/>])/g,'<$1x:$2'));
+ }
+ const ordered=new JSZip();
+ for(const name of ['xl/workbook.xml',...Object.keys(zip.files).filter(name=>name!=='xl/workbook.xml'&&!zip.files[name].dir)]) ordered.file(name,await zip.file(name).async('nodebuffer'),{createFolders:false});
+ return ordered.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
+}
+test('prefixed SpreadsheetML reproduces ExcelJS sheets exception and parses without changing original bytes or values',async()=>{
+ const bytes=await prefixedWorkbook();const original=Buffer.from(bytes);
+ await assert.rejects(new ExcelJS.Workbook().xlsx.load(bytes),/Cannot read properties of undefined.*sheets/);
+ const parsed=await readWorkbook(bytes);assert.equal(parsed.errors.length,0);assert.equal(parsed.groups.size,1);
+ const value=[...parsed.groups.values()][0];assert.equal(value.items[0].item_name,'Literal <x:v> & "name"');assert.equal(value.items[0].qty,'1.000');
+ assert.deepEqual(bytes,original);
+ const {sha256}=await import('../lib/capital-goods-incoming/send');assert.equal(parsed.workbookHash,sha256(original.toString('base64')));
+ const review={workbookHash:parsed.workbookHash,groups:[{group:'receipt-1',reference:'FI-1310-261202-002'}]};
+ let checkedReference=false;await assert.rejects(confirmWorkbook({$transaction:async(fn:any)=>fn({$queryRaw:async(q:any)=>{assert.ok(q.values.some((v:any)=>Array.isArray(v)&&v[0]===review.groups[0].reference));checkedReference=true;return[{conflict:true}]}})} as never,{company:1310,user:'offline',grants:{canView:true,canCreate:true,canEdit:true}},bytes,review),/REFERENCE_HISTORY_CONFLICT/);assert.equal(checkedReference,true);
+ let reads=0;const db:any={$queryRaw:async()=>{reads++;return[{prefix:'FI-1310-261202-',maximum:'1'}]},$transaction:async(fn:any)=>{reads++;return fn({companies:{findMany:async()=>[{code:1310},{code:1370}]},item_types:{findMany:async()=>[{item_type_code:'HIBE-M'}]},insw_uom_mapping:{findMany:async()=>[{wms_uom:'PCS'}]},$queryRaw:async()=>[]});}};
+ const actor:Actor={company:1310,user:'offline',grants:{canView:true,canCreate:true,canEdit:true}};
+ const preview=await previewWorkbook(db,actor,bytes);assert.equal(preview.errors.length,0);assert.equal(preview.receipts[0].reference,'FI-1310-261202-002');assert.equal(reads,2);
+ await assert.rejects(confirmWorkbook({} as never,actor,bytes,{workbookHash:'changed',groups:[]}),/WORKBOOK_PREVIEW_CHANGED/);
+});
+test('namespace normalization respects namespace rebinding and leaves literal prefix text intact',()=>{
+ const xml='<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:v>&lt;x:v&gt;&amp;</x:v><foreign xmlns:x="urn:extension"><x:keep/></foreign></x:worksheet>';
+ const result=excelCompatibleXml(xml)!;assert.match(result,/<worksheet[^>]+xmlns="http:\/\/schemas.openxmlformats.org\/spreadsheetml\/2006\/main"/);
+ assert.match(result,/&lt;x:v&gt;&amp;/);assert.match(result,/<x:keep>/);assert.match(result,/<foreign[^>]+xmlns=""/);
+ assert.equal(excelCompatibleXml('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>'),null);
+});
+test('prefixed formulas remain rejected before namespace compatibility conversion',async()=>{
+ const zip=await JSZip.loadAsync(await prefixedWorkbook());zip.file('xl/worksheets/sheet1.xml','<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData><x:row r="1"><x:c r="A1"><x:f>1+1</x:f></x:c></x:row></x:sheetData></x:worksheet>');
+ await assert.rejects(readWorkbook(await zip.generateAsync({type:'nodebuffer'})),/FORMULA_OR_EXTERNAL_LINK/);
 });

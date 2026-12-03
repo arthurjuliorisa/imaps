@@ -1,7 +1,7 @@
 export class ReceiptError extends Error {
-  constructor(public readonly code: string, public readonly status = 409) { super(code); }
+  constructor(public readonly code: string, public readonly status = 409, public readonly context?: { field?: string; item?: number; receipt?: number; row?: number; group?: string; column?: string; value?: string }) { super(code); }
 }
-export function fail(code: string, status = 409): never { throw new ReceiptError(code, status); }
+export function fail(code: string, status = 409, context?: { field?: string; item?: number; receipt?: number; row?: number; group?: string; column?: string; value?: string }): never { throw new ReceiptError(code, status, context); }
 export type Scope = { company: number; id: number; date: string; reference: string };
 export type Grants = { canView: boolean; canCreate: boolean; canEdit: boolean };
 export type Actor = { company: number; user: string; grants: Grants };

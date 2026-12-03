@@ -135,13 +135,13 @@ test('actual Edit normalized no-op preserves version and avoids source/control w
  assert.deepEqual(await editReceipt(db,actor,scope,1,v),{version:1,changed:false});assert.equal(writes,0);
  await assert.rejects(editReceipt(db,actor,scope,2,v),/EDIT_NOT_ALLOWED/);o.control.lock_kind='SEZ';await assert.rejects(editReceipt(db,actor,scope,1,v),/EDIT_NOT_ALLOWED/);assert.equal(writes,0);
 });
-test('actual BZ Submit locks pending stock without claiming or sending', async()=>{
- const {o,scope}=owned();scope.company=1310;scope.reference='FI-1310-261202-001';o.control.company_code=1310;o.control.wms_id=scope.reference;o.header.company_code=1310;o.header.wms_id=scope.reference;
+for (const stockState of ['PENDING', 'FAILED'] as const) test(`actual BZ Submit locks ${stockState} stock without claiming or sending`, async()=>{
+ const {o,scope}=owned();o.control.stock_state=stockState;scope.company=1310;scope.reference='FI-1310-261202-001';o.control.company_code=1310;o.control.wms_id=scope.reference;o.header.company_code=1310;o.header.wms_id=scope.reference;
  const bz={...actor,company:1310};let locked=false;
  const tx:any={$queryRaw:async(q:any)=>{const s=Array.isArray(q)?q.join(''):q.sql;return s.includes('capital_goods_incoming_controls')?[o.control]:[];},$executeRaw:async(q:any)=>{assert.match(q.join(''),/lock_kind = 'BZ'/);assert.doesNotMatch(q.join(''),/claim_id|send_state =/);locked=true;return 1;},
   incoming_goods:{findMany:async()=>[o.header]},incoming_good_items:{findMany:async()=>o.items},companies:{findMany:async()=>[{code:1310},{code:1380}],findUnique:async()=>({company_type:'BZ'})},
   item_types:{findMany:async()=>[{item_type_code:'HIBE-M'}]},insw_uom_mapping:{findMany:async()=>[{wms_uom:'PCS'}]},stock_daily_snapshot:{findMany:async()=>[]}};
- assert.deepEqual(await submitReceipt({$transaction:async(f:any)=>f(tx)} as never,bz,scope,1),{locked:true});assert.equal(locked,true);assert.equal(o.control.stock_state,'PENDING');
+ assert.deepEqual(await submitReceipt({$transaction:async(f:any)=>f(tx)} as never,bz,scope,1),{locked:true});assert.equal(locked,true);assert.equal(o.control.stock_state,stockState);
 });
 test('stale stock retry cannot mark a newer version failed',async()=>{
  const {o,scope}=owned();let marked=false;

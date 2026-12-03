@@ -6,5 +6,5 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
   try { const actor = await authorize(request, 'send'); const { id } = await context.params; const body = await request.json();
     const scope = scopeFrom(actor.company, id, body);
     return Response.json(await sendReceipt(prisma, actor, scope, expectedVersion(body.version)));
-  } catch (error) { return errorResponse(error); }
+  } catch (error) { return errorResponse(error, '[id]/send'); }
 }

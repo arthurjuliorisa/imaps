@@ -8,5 +8,5 @@ export async function POST(request: Request) {
   try { const actor = await authorize(request, 'create'); assertGate(actor.company); const { dates } = await request.json();
     if (!Array.isArray(dates) || !dates.length || dates.length > 100 || dates.some(d => typeof d !== 'string' || !realDate(d) || d > jakartaToday())) fail('INVALID_DATES', 400);
     return Response.json({ references: await previewReferences(prisma, actor.company, dates) });
-  } catch (error) { return errorResponse(error); }
+  } catch (error) { return errorResponse(error, 'preview-reference'); }
 }

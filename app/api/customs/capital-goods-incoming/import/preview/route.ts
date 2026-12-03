@@ -4,5 +4,5 @@ import { previewWorkbook, workbookRequest } from '@/lib/capital-goods-incoming/e
 export async function POST(request: Request) {
   try { const actor = await authorize(request, 'create'); assertGate(actor.company);
     return Response.json(await previewWorkbook(prisma, actor, await workbookRequest(request)));
-  } catch (error) { return errorResponse(error); }
+  } catch (error) { return errorResponse(error, 'import/preview'); }
 }

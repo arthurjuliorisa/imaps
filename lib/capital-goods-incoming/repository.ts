@@ -66,11 +66,14 @@ export async function validateMasters(db: DB, company: number, receipts: Receipt
     const key = JSON.stringify([i.item_code, i.uom]);
     const set = stockTypes.get(key) ?? new Set<string>(); set.add(i.item_type); stockTypes.set(key, set);
   }
-  if (owners.some(o => !companySet.has(o))) fail('INACTIVE_COMPANY_OR_OWNER', 400);
-  for (const i of items) {
-    if (!typeSet.has(i.item_type) || !uoms.has(i.uom.toUpperCase())) fail('INACTIVE_TYPE_OR_UOM', 400);
+  if (!companySet.has(company)) fail('INACTIVE_COMPANY_OR_OWNER', 400);
+  const inactiveReceipt = receipts.findIndex(r => !companySet.has(r.owner));
+  if (inactiveReceipt >= 0) fail('INACTIVE_COMPANY_OR_OWNER', 400, { receipt: inactiveReceipt + 1, field: 'owner' });
+  for (const [receiptIndex, receipt] of receipts.entries()) for (const [itemIndex, i] of receipt.items.entries()) {
+    const context = { receipt: receiptIndex + 1, item: itemIndex + 1 };
+    if (!typeSet.has(i.item_type) || !uoms.has(i.uom.toUpperCase())) fail('INACTIVE_TYPE_OR_UOM', 400, { ...context, field: !typeSet.has(i.item_type) ? 'item_type' : 'uom' });
     const prior = stockTypes.get(JSON.stringify([i.item_code, i.uom]));
-    if (prior && [...prior].some(t => t !== i.item_type)) fail('ITEM_TYPE_CONFLICT', 400);
+    if (prior && [...prior].some(t => t !== i.item_type)) fail('ITEM_TYPE_CONFLICT', 400, { ...context, field: 'item_type' });
   }
 }
 export async function transaction<T>(db: PrismaClient, work: (tx: DB) => Promise<T>): Promise<T> {

@@ -1,9 +1,10 @@
 'use client';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Dialog, DialogActions, DialogContent, DialogTitle, Stack, Typography } from '@mui/material';
 import type { ReceiptDTO } from '@/lib/capital-goods-incoming/contracts';
 import type { CapitalGoodsTransaction } from '@/types/transaction';
 import { useToast } from '@/app/components/ToastProvider';
+import { commandOutcome, errorMessage, readResult, requestMessage, uncertainRequest } from '@/lib/capital-goods-incoming/error-messages';
 import { ReceiptDialog, ReceiptDetails } from './ReceiptDialog';
 export function receiptTuple(row: CapitalGoodsTransaction) {
   const match = /^IN-([1-9]\d*)-/.exec(row.id);
@@ -18,42 +19,50 @@ export function useReceiptStatuses(rows: CapitalGoodsTransaction[], revision: nu
     const tuples = [...new Map(rows.flatMap(row => { const t = receiptTuple(row); return t ? [[JSON.stringify(t), t] as const] : []; })).values()];
     setState({ create: false, receipts: new Map(), error: '' });
     fetch('/api/customs/capital-goods-incoming/status', { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tuples }) })
-      .then(async r => { const result = await r.json(); if (!r.ok) throw new Error(result.code || 'Local IN status unavailable'); return result; })
+      .then(async r => { return readResult(r, 'status'); })
       .then(result => { if (!controller.signal.aborted) setState({ create: !!result.feature?.create, error: '', receipts: new Map(result.receipts.filter((r: { owned: boolean }) => r.owned).map((r: ReceiptDTO) => [`${r.id}/${r.date}/${r.reference}`, r])) }); })
-      .catch(e => { if (!controller.signal.aborted) setState({ create: false, receipts: new Map(), error: e.message }); });
+      .catch(e => { if (!controller.signal.aborted) setState({ create: false, receipts: new Map(), error: requestMessage(e, 'status') }); });
     return () => controller.abort();
   }, [rows, revision]);
   return state;
 }
 export function ReceiptStatus({ value, onSuccess }: { value?: ReceiptDTO; onSuccess: () => void }) {
-  const toast = useToast(); const [open, setOpen] = useState(false); const [editing, setEditing] = useState(false); const [confirm, setConfirm] = useState<'submit' | 'send' | null>(null); const [busy, setBusy] = useState(false); const [error, setError] = useState('');
+  const toast = useToast(); const [open, setOpen] = useState(false); const [editing, setEditing] = useState(false); const [confirm, setConfirm] = useState<'submit' | 'send' | null>(null); const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [blocked, setBlocked] = useState(false); const [uncertain, setUncertain] = useState(false); const inFlight = useRef(false);
   if (!value) return null;
   const run = async (action: 'submit' | 'send' | 'stock-retry') => {
-    setBusy(true); setError('');
+    if (inFlight.current || uncertain || blocked && action !== 'stock-retry') return;
+    inFlight.current = true; setBusy(true); setError('');
     try {
       const response = await fetch(`/api/customs/capital-goods-incoming/${value.id}/${action}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ incoming_date: value.date, reference: value.reference, version: value.version }) });
-      const result = await response.json(); if (!response.ok || result.code) throw new Error(result.code || 'Command failed');
-      if (action === 'send' && result.state !== 'SUCCESS') {
-        const message = `INSW: ${result.state}. Review required; this attempt cannot be resent.`; setError(message); toast.error(message);
-      } else toast.success(action === 'send' ? 'INSW: SUCCESS' : action === 'submit' ? 'Receipt locked' : `Stock: ${result.state}`);
-      setConfirm(null); onSuccess();
-    } catch (e) { setError((e as Error).message); toast.error((e as Error).message); onSuccess(); } finally { setBusy(false); }
+      const result = await readResult(response, action);
+      const outcome = commandOutcome(action, result);
+      if (outcome.success) toast.success(outcome.message);
+      else { setError(outcome.message); toast.error(outcome.message); }
+      if (action === 'send' || action === 'submit') setBlocked(true);
+    } catch (e) {
+      const message = requestMessage(e, action); setError(message); toast.error(message);
+      if (uncertainRequest(e)) { setBlocked(true); setUncertain(true); }
+    } finally {
+      setConfirm(null); setBusy(false); inFlight.current = false;
+      // Read-only status refresh; never replay the mutation.
+      onSuccess();
+    }
   };
   return <>
-    <Button size="small" onClick={() => { setOpen(true); setError(''); }}>{value.stock} / {value.locked ? 'Locked' : 'Open'} / {value.send}</Button>
+    <Button size="small" onClick={() => { setOpen(true); if (!blocked) setError(''); }}>{value.stock} / {value.locked ? 'Locked' : 'Open'} / {value.send}</Button>
     <Dialog open={open} onClose={busy ? undefined : () => setOpen(false)} maxWidth="md" fullWidth><DialogTitle>{value.reference}</DialogTitle>
       <DialogContent><Stack spacing={2} sx={{ textAlign: 'left' }}>
         <Typography>Saved v{value.version} · Stock {value.stock} · {value.locked ? 'Locked' : 'Open'} · INSW {value.send}</Typography>
-        {value.reason && <Alert severity="warning">{value.reason}</Alert>}{error && <Alert severity="error">{error}</Alert>}
+        {value.reason && <Alert severity="warning">{errorMessage(value.reason === 'STOCK_CALCULATION_FAILED' ? 'stock-retry' : 'status', value.reason)}</Alert>}{error && <Alert severity="error">{error}</Alert>}
         <ReceiptDetails receipt={value.receipt} />
         {confirm && <Alert severity="warning">{confirm === 'send' ? 'Send once to INSW and permanently lock this version? Uncertain delivery requires provider review; there is no retry or resend.' : 'Submit and permanently lock this BZ receipt? Stock recovery remains available.'}</Alert>}
       </Stack></DialogContent>
-      <DialogActions><Button onClick={() => setOpen(false)} disabled={busy}>Close</Button>
-        <Button disabled={busy || !value.actions.edit} onClick={() => setEditing(true)}>Edit</Button>
-        <Button disabled={busy || !value.actions.stockRetry} onClick={() => run('stock-retry')}>Process stock</Button>
-        <Button disabled={busy || !value.actions.submit} onClick={() => setConfirm('submit')}>BZ Submit</Button>
-        <Button disabled={busy || !value.actions.send} onClick={() => setConfirm('send')}>SEZ Send</Button>
-        {confirm && <Button variant="contained" disabled={busy || !(confirm === 'send' ? value.actions.send : value.actions.submit)} onClick={() => run(confirm)}>Confirm {confirm}</Button>}
+      <DialogActions>{blocked && <Button disabled={busy} onClick={onSuccess}>Refresh status</Button>}<Button onClick={() => setOpen(false)} disabled={busy}>Close</Button>
+        <Button disabled={busy || blocked || !value.actions.edit} onClick={() => setEditing(true)}>Edit</Button>
+        <Button disabled={busy || uncertain || !value.actions.stockRetry} onClick={() => run('stock-retry')}>Process stock</Button>
+        <Button disabled={busy || blocked || !value.actions.submit} onClick={() => setConfirm('submit')}>BZ Submit</Button>
+        <Button disabled={busy || blocked || !value.actions.send} onClick={() => setConfirm('send')}>SEZ Send</Button>
+        {confirm && <Button variant="contained" disabled={busy || blocked || !(confirm === 'send' ? value.actions.send : value.actions.submit)} onClick={() => run(confirm)}>Confirm {confirm}</Button>}
       </DialogActions>
     </Dialog>
     <ReceiptDialog open={editing} receipt={value} onClose={() => setEditing(false)} onSuccess={onSuccess} />

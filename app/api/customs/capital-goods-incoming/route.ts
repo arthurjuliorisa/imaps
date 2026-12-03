@@ -5,5 +5,5 @@ export async function POST(request: Request) {
   try { const actor = await authorize(request, 'create'); const value = await request.json();
     const scopes = await saveReceipts(prisma, actor, [value]);
     return Response.json({ success: true, receipts: scopes }, { status: 201 });
-  } catch (error) { return errorResponse(error); }
+  } catch (error) { return errorResponse(error, 'save'); }
 }

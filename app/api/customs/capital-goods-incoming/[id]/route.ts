@@ -9,10 +9,10 @@ export async function GET(request: Request, context: Context) {
     const scope = scopeFrom(actor.company, id, { incoming_date: q.get('incoming_date'), reference: q.get('reference') });
     const result = await statusBatch(prisma, actor, [scope]); if (!result.receipts[0]?.owned) fail('NOT_LOCAL_RECEIPT', 404);
     return Response.json(result.receipts[0]);
-  } catch (error) { return errorResponse(error); }
+  } catch (error) { return errorResponse(error, 'receipt-read'); }
 }
 export async function PATCH(request: Request, context: Context) {
   try { const actor = await authorize(request, 'edit'); const { id } = await context.params; const body = await request.json();
     return Response.json(await editReceipt(prisma, actor, scopeFrom(actor.company, id, body), expectedVersion(body.version), body.receipt));
-  } catch (error) { return errorResponse(error); }
+  } catch (error) { return errorResponse(error, 'edit'); }
 }
