@@ -253,7 +253,7 @@ test('worker parent: category, frozen hash, history/identity and authorized succ
 
 function route(db: any, authenticated = true, body: unknown = { reason: 'reviewed', commitment: true }) {
   const exports: any = {};
-  const imports: any = { '@/lib/insw-queue/wms-coordination': coordination, 'next/server': { NextResponse },
+  const imports: any = { '@/lib/capital-goods-incoming/send': {}, '@/lib/capital-goods-incoming/contracts': { ReceiptError: class extends Error {} }, '@/lib/insw-queue/wms-coordination': coordination, 'next/server': { NextResponse },
     '@/lib/prisma': { prisma: db }, '@/lib/insw-auth': { checkInswAuth: async (action: string) => {
       expect(action).toBe('edit'); return authenticated ? { authenticated: true, session: { user: { id: 'op' } } }
         : { authenticated: false, response: NextResponse.json({}, { status: 403 }) };
@@ -730,4 +730,23 @@ test('UAT3-04: latest completed timeout successor can create cycle 3; stale orig
   expect(audits).toHaveLength(2);
   expect(h.parent.status).toBe('SUPERSEDED');
   expect(successors[0].status).toBe('SUPERSEDED');
+});
+
+test('CG IN reuses complete-response categories without queue-finalizer or retry-budget context', () => {
+  for (const [classification, reasonCode, httpCode, providerStatus, expected] of [
+    ['PERMANENT_FAILURE','MISSING_ITEM_VALIDATION',400,false,true],
+    ['PERMANENT_FAILURE','AUTHORIZATION_FAILURE',401,false,true],
+    ['UNKNOWN','UNRECOGNIZED_CODE_02',400,false,true],
+    ['UNKNOWN','CONTRADICTORY_RESPONSE',400,true,true],
+    ['UNKNOWN','MALFORMED_RESPONSE',422,null,true],
+    ['UNKNOWN','UNCLASSIFIED_RESPONSE',422,false,true],
+    ['DUPLICATE_POSSIBILITY','DUPLICATE_POSSIBILITY',400,false,false],
+    ['TRANSIENT_FAILURE','RATE_LIMIT_REJECTION',429,false,false],
+    ['TRANSIENT_FAILURE','REQUEST_TIMEOUT',null,null,false],
+    ['UNKNOWN','NOT_STARTED',null,null,false],
+  ] as const) {
+    const outcome={classification,reasonCode,httpCode,providerStatus,responseEvidence:'COMPLETE',providerMessage:'API rate limit exceeded'};
+    expect(coordination.resendResponseCategoryEligible(outcome)).toBe(expected);
+    expect(coordination.resendResponseCategoryEligible({...outcome,responseEvidence:'UNAVAILABLE'})).toBe(false);
+  }
 });

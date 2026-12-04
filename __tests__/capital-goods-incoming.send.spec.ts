@@ -1,6 +1,12 @@
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+import ts from 'typescript';
+import { NextResponse } from 'next/server';
+import { ReceiptError, scopeFrom, expectedVersion } from '../lib/capital-goods-incoming/contracts';
+import * as coordination from '../lib/insw-queue/wms-coordination';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { performSingleAttempt, boundedOutcome, sha256, type Frozen, type Outcome } from '../lib/capital-goods-incoming/send';
+import { capitalGoodsResendEvidence, sendReceipt, performSingleAttempt, boundedOutcome, sha256, type Frozen, type Outcome } from '../lib/capital-goods-incoming/send';
 const payload = { data: [{ dokumenKegiatan: [{ nomorDokKegiatan: 'FI-1370-261202-001' }] }] };
 function harness(failure = '', response = new Response(JSON.stringify({ status: true }), { status: 200 })) {
   let state = 'NONE'; let requests = 0; let repair = 0; const body = JSON.stringify(payload);
@@ -112,24 +118,26 @@ for (const provider of providerCases) test(`production Send atomically retains $
   const control:any={company_code:1370,incoming_good_id:7,incoming_date:new Date(scope.date),wms_id:scope.reference,version:1,stock_version:1,stock_state:'COMPLETE',remaining_keys:[],send_state:'NONE',lock_kind:null,claim_id:null,tracking_log_id:null};
   const header:any={id:7,company_code:1370,wms_id:scope.reference,incoming_date:new Date(scope.date),owner:1380,customs_document_type:null,ppkek_number:'N',customs_registration_date:null,is_non_facility:true,incoming_evidence_number:'EV',invoice_number:null,invoice_date:null,shipper_name:'Supplier'};
   const items:any[]=[{id:1,incoming_good_id:7,incoming_good_company:1370,incoming_good_date:new Date(scope.date),item_type:'HIBE-M',item_code:'MACHINE',item_name:'Machine',hs_code:null,uom:'PCS',qty:new Prisma.Decimal('1.125'),currency:'IDR',amount:new Prisma.Decimal('123.4567')}];
-  let log:any;let posts=0;let posted='';let originalClaim='';let trackingReads=0;let outcomeWrites=0;
+  let conflictingHistory=false;const history:any[]=[];let log:any;let posts=0;let posted='';let originalClaim='';let trackingReads=0;let outcomeWrites=0;
   const tx:any={
-    $queryRaw:async(q:any)=>{const sql=Array.isArray(q)?q.join(''):q.sql;return sql.includes('SELECT * FROM capital_goods_incoming_controls')?[control]:sql.includes('AS conflict')?[{conflict:false}]:[];},
+    $queryRaw:async(q:any)=>{const sql=Array.isArray(q)?q.join(''):q.sql;return sql.includes('SELECT * FROM capital_goods_incoming_controls')?[control]:sql.includes('AS conflict')?[{conflict:false}]:sql.includes('WITH p AS MATERIALIZED')?(conflictingHistory?[]:history.filter(l=>l.id!==control.tracking_log_id || ['UNKNOWN','REJECTED'].includes(control.send_state)).map(l=>({id:l.id}))):[];},
     $queryRawUnsafe:async()=>[{id:7,wms_id:scope.reference,company_code:1370,company_name:'Receiving',customs_document_type:null,cust_doc_registration_no:'N',reg_date:null,is_non_facility:true,doc_number:'EV',doc_date:new Date(scope.date),shipper_name:'Supplier',type_code:'HIBE-M',item_code:'MACHINE',item_name:'Machine',unit:'PCS',quantity:items[0].qty,value_amount:items[0].amount}],
     $executeRaw:async(q:any,...v:any[])=>{const sql=q.join('');
-      if(sql.includes("SET send_state = 'CLAIMED'")){control.send_state='CLAIMED';control.claim_id=v[0];originalClaim=v[0];control.tracking_log_id=v[1];control.lock_kind='SEZ';control.locked_version=1;}
+      if(sql.includes("SET send_state = 'CLAIMED'")){control.send_state='CLAIMED';control.claim_id=v[0];originalClaim=v[0];control.tracking_log_id=v[1];control.lock_kind='SEZ';control.locked_version=1;control.armed_at=null;control.outcome_code=null;}
       else if(sql.includes("SET send_state = 'FROZEN'"))control.send_state='FROZEN';
       else if(sql.includes("SET send_state = 'ARMED'")){control.send_state='ARMED';control.armed_at=new Date();}
-      else if(sql.includes('SET send_state = ')){control.send_state=v[0];}
+      else if(sql.includes("SET send_state = 'PREP_FAILED'")){if(['CLAIMED','FROZEN'].includes(control.send_state)&&!control.armed_at)control.send_state='PREP_FAILED';}
+      else if(sql.includes('SET send_state = ')){control.send_state=v[0];control.outcome_code=v[1];}
       return 1;},
+    capital_goods_incoming_controls:{findMany:async()=>[control]},
     incoming_goods:{findMany:async()=>[header]},incoming_good_items:{findMany:async()=>items},
     companies:{findUnique:async()=>({status:'ACTIVE',deleted_at:null,company_type:'SEZ'}),findMany:async()=>[{code:1370},{code:1380}]},
     item_types:{findMany:async()=>[{item_type_code:'HIBE-M'}]},stock_daily_snapshot:{findMany:async()=>[]},
     insw_uom_mapping:{findMany:async()=>[{wms_uom:'PCS',insw_uom:'PCE',is_active:true}]},
-    insw_tracking_log:{create:async({data}:any)=>{assert.equal(log,undefined);log={id:BigInt(9),...data};return log;},findUniqueOrThrow:async()=>{trackingReads++;return log;},
-      updateMany:async({where,data}:any)=>{if(log.insw_status!==where.insw_status)return{count:0};if(where.insw_status==='ARMED'){outcomeWrites++;if(provider.bookkeepingFailure && outcomeWrites===1)throw Error('offline bookkeeping failed');assert.deepEqual(provider.conflict ? data.insw_response.data : Object.fromEntries(Object.entries(data.insw_response).filter(([key])=>!['httpStatus','httpStatusText','contentType'].includes(key))),provider.response);assert.equal(data.insw_response.httpStatus,provider.http);assert.equal(data.insw_response.httpStatusText,provider.http===400?'Bad Request':'OK');assert.equal(data.insw_response.contentType,'application/json; charset=utf-8');assert.equal(data.insw_status,provider.state==='SUCCESS'?'SUCCESS':'FAILED');assert.equal(data.metadata.capitalGoodsInOutcome.code,provider.code);assert.equal(data.metadata.capitalGoodsInOutcome.state,provider.state);}Object.assign(log,data);return{count:1};},update:async({data}:any)=>{Object.assign(log,data);return log;}},
+    insw_tracking_log:{create:async({data}:any)=>{log={id:BigInt(9+history.length),...data};history.push(log);return log;},findMany:async({where}:any)=>history.filter(l=>where.id.in.includes(l.id)&&l.company_code===where.company_code),findFirst:async()=>log,findUniqueOrThrow:async()=>{trackingReads++;return log;},
+      updateMany:async({where,data}:any)=>{if(log.insw_status!==where.insw_status)return{count:0};if(where.insw_status==='ARMED' && log.id===BigInt(9)){outcomeWrites++;if(provider.bookkeepingFailure && outcomeWrites===1)throw Error('offline bookkeeping failed');assert.deepEqual(provider.conflict ? data.insw_response.data : Object.fromEntries(Object.entries(data.insw_response).filter(([key])=>!['httpStatus','httpStatusText','contentType'].includes(key))),provider.response);assert.equal(data.insw_response.httpStatus,provider.http);assert.equal(data.insw_response.httpStatusText,provider.http===400?'Bad Request':'OK');assert.equal(data.insw_response.contentType,'application/json; charset=utf-8');assert.equal(data.insw_status,provider.state==='SUCCESS'?'SUCCESS':'FAILED');assert.equal(data.metadata.capitalGoodsInOutcome.code,provider.code);assert.equal(data.metadata.capitalGoodsInOutcome.state,provider.state);}Object.assign(log,data);return{count:1};},update:async({data}:any)=>{Object.assign(log,data);return log;}},
   };
-  let tail=Promise.resolve();const db:any={$transaction:(fn:any)=>{const run=tail.then(()=>fn(tx));tail=run.catch(()=>undefined);return run;},insw_tracking_log:tx.insw_tracking_log};
+  let tail=Promise.resolve();const db:any={...tx,$transaction:(fn:any)=>{const run=tail.then(()=>fn(tx));tail=run.catch(()=>undefined);return run;},insw_tracking_log:tx.insw_tracking_log};
   const prior=INSWIntegrationService.prototype.requestFrozenTransaction;
   INSWIntegrationService.prototype.requestFrozenTransaction=async function(body:string){posts++;posted=body;assert.equal(control.send_state,'ARMED');assert.equal(log.insw_status,'ARMED');return new Response(JSON.stringify(provider.response),{status:provider.http,statusText:provider.http===400?'Bad Request':'OK',headers:{'content-type':'application/json; charset=utf-8'}});};
   try{
@@ -150,6 +158,89 @@ for (const provider of providerCases) test(`production Send atomically retains $
     assert.equal(outcomeWrites,provider.bookkeepingFailure && provider.state==='SUCCESS'?2:1);
     assert.equal(control.send_state,provider.bookkeepingFailure?'ARMED':provider.state);assert.equal(control.lock_kind,'SEZ');
     await sendReceipt(db,actor,scope,1);assert.equal(posts,1);assert.equal(control.claim_id,originalClaim);
+    if (provider.code === 'UNRECOGNIZED_CODE_02' && !provider.bookkeepingFailure && !provider.conflict && provider.response.message === 'Data belum diproses.') {
+      const { logResendEligibility } = await import('../lib/insw-log-actions');
+      const parent = history[0]; const priorEvidence = structuredClone(parent); const priorBody = parent.insw_request_payload;
+      assert.equal((await logResendEligibility(db,1370,[parent])).has(String(parent.id)),true);
+      const eligible = () => capitalGoodsResendEvidence(db,1370,[parent.id]);
+      for (const [key,value] of [['payloadHash','corrupt'],['destination','REAL'],['destinationBinding','wrong-account'],['sourceHash','bad'],['mappingHash','bad'],['date','2026-12-03'],['version',2],['armedAt',null]] as const) {
+        const priorValue=parent.metadata[key]; parent.metadata[key]=value; assert.equal((await eligible()).size,0,key);parent.metadata[key]=priorValue;
+      }
+      const binding=parent.metadata.destinationBinding; delete parent.metadata.destinationBinding;assert.equal((await eligible()).size,0);parent.metadata.destinationBinding=binding;
+      const outcome=parent.metadata.capitalGoodsInOutcome;delete parent.metadata.capitalGoodsInOutcome;assert.equal((await eligible()).size,0);parent.metadata.capitalGoodsInOutcome=outcome;
+      const response=parent.insw_response;parent.insw_response=null;assert.equal((await eligible()).size,0);parent.insw_response=response;
+      for (const state of ['ARMED','CLAIMED','FROZEN','PREP_FAILED','SUCCESS']) {const original=control.send_state;control.send_state=state;assert.equal((await eligible()).size,0,state);control.send_state=original;}
+      for (const [key,value] of [['stock_state','PENDING'],['locked_version',2],['tracking_log_id',BigInt(8)]]) {const original=control[key as string];control[key as string]=value;assert.equal((await eligible()).size,0,String(key));control[key as string]=original;}
+      const mode=process.env.INSW_1370_USE_TEST_MODE;process.env.INSW_1370_USE_TEST_MODE='false';process.env.INSW_1370_UNIQUE_KEY_REAL='different';assert.equal((await eligible()).size,0);process.env.INSW_1370_USE_TEST_MODE=mode;
+      const key=process.env.INSW_1370_UNIQUE_KEY_TEST;process.env.INSW_1370_UNIQUE_KEY_TEST='changed-account';assert.equal((await eligible()).size,0);process.env.INSW_1370_UNIQUE_KEY_TEST=key;
+      const gate=process.env.CG_IN_SEND_ENABLED_COMPANIES;process.env.CG_IN_SEND_ENABLED_COMPANIES='';assert.equal((await eligible()).size,0);process.env.CG_IN_SEND_ENABLED_COMPANIES=gate;
+      const manual={parent:parent.id,reason:'Cause reviewed; accept duplicate risk',commitment:true};
+      // SQL result double: physical history/queue conflict evaluation is deferred.
+      conflictingHistory=true;assert.equal((await eligible()).size,0);
+      await sendReceipt(db,actor,scope,1,manual);assert.equal(posts,1);assert.equal(history.length,1);conflictingHistory=false;
+
+      for (const invalid of [{...manual,reason:''},{...manual,reason:'x'.repeat(501)},{...manual,commitment:false},{...manual,commitment:'true'}]) {
+        await assert.rejects(sendReceipt(db,actor,scope,1,invalid as any));
+      }
+      await assert.rejects(sendReceipt(db,{...actor,company:1380},scope,1,manual));
+      await assert.rejects(sendReceipt(db,{...actor,grants:{...actor.grants,canEdit:false}},scope,1,manual));
+      INSWIntegrationService.prototype.requestFrozenTransaction=async function(body:string){posts++;assert.equal(body,priorBody);assert.equal(control.send_state,'ARMED');return Response.json({status:true,code:'01'});};
+      const originalTransaction=db.$transaction; const beforeControl=structuredClone(control);
+      for(const fault of ['claim-commit','arm-commit','outcome-write']) {
+        let phase=0;const startPosts:number=posts;
+        db.$transaction=async(fn:any)=>{
+          phase++;const step=phase;
+          if(fault==='outcome-write'&&step===4)throw Error('lost outcome transaction');
+          const result=await originalTransaction(fn);
+          if(fault==='claim-commit'&&step===1 || fault==='arm-commit'&&step===3)throw Error('unacknowledged commit');
+          return result;
+        };
+        const result=await sendReceipt(db,actor,scope,1,manual);assert.equal(result.state,'UNKNOWN',fault);
+        assert.equal(posts-startPosts,fault==='outcome-write'?1:0,fault);
+        assert.equal((await eligible()).size,0,fault);assert.deepEqual(parent,priorEvidence);
+        if(fault==='outcome-write'){assert.equal(log.insw_status,'SUCCESS');assert.equal(log.insw_error,'CONTROL_BOOKKEEPING_REVIEW_REQUIRED');assert.equal(control.send_state,'ARMED');}
+        db.$transaction=originalTransaction;await sendReceipt(db,actor,scope,1,manual);assert.equal(posts-startPosts,fault==='outcome-write'?1:0);
+        // Restore only the in-memory double between independent fault scenarios.
+        Object.assign(control,structuredClone(beforeControl));history.splice(1);log=parent;posts=startPosts;
+      }
+      // Execute the actual existing endpoint with auth/company/transport doubles.
+      let authenticated=true;let requestCompany=1370;let requestType='capital_goods_in';let queueCalls=0;
+      db.insw_tracking_log.findFirst=async({where}:any)=>where.company_code===1370?{...parent,transaction_type:requestType}:null;
+      const exports:any={};const imports:any={
+        '@/lib/capital-goods-incoming/send':{capitalGoodsResendEvidence,sendReceipt},
+        '@/lib/capital-goods-incoming/contracts':{ReceiptError,scopeFrom,expectedVersion},
+        '@/lib/insw-queue/wms-coordination':{...coordination,resendWmsLog:async()=>{queueCalls++;return{status:'accepted'};}},
+        'next/server':{NextResponse},'@/lib/prisma':{prisma:db},
+        '@/lib/insw-auth':{checkInswAuth:async(action:string)=>{assert.equal(action,'edit');return authenticated
+          ?{authenticated:true,session:{user:{id:actor.user}},grants:{canView:true,canCreate:false,canEdit:true}}
+          :{authenticated:false,response:NextResponse.json({},{status:403})};}},
+        '@/lib/company-validation':{validateCompanyCode:()=>({success:true,companyCode:requestCompany})},
+      };
+      vm.runInNewContext(ts.transpileModule(readFileSync('app/api/insw/logs/[id]/resend/route.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText,
+        {exports,require:(name:string)=>{assert.ok(name in imports,name);return imports[name];},BigInt,console:{error(){}}});
+      const post=(body:any={reason:manual.reason,commitment:true})=>exports.POST(new Request('https://offline.invalid/api/insw/logs/9/resend',
+        {method:'POST',body:JSON.stringify(body)}),{params:Promise.resolve({id:String(parent.id)})});
+      for(const body of [{},{reason:'x',commitment:'true'},{reason:' x',commitment:true},{reason:'x'.repeat(501),commitment:true}])assert.equal((await post(body)).status,400);
+      authenticated=false;assert.equal((await post()).status,403);authenticated=true;
+      requestCompany=1380;assert.equal((await post()).status,404);requestCompany=1370;
+      const savedHash=parent.metadata.payloadHash;parent.metadata.payloadHash='corrupt';assert.equal((await post()).status,409);parent.metadata.payloadHash=savedHash;
+      for(const type of ['scrap_in','scrap_out','capital_goods_out']){requestType=type;assert.equal((await post()).status,409);}
+      for(const type of coordination.wmsLogTypes){requestType=type;assert.equal((await post()).status,202);}assert.equal(queueCalls,6);
+      requestType='capital_goods_in';
+      // Existing harness serializes transactions; this is mocked concurrency.
+      const responses=await Promise.all([post(),post()]);
+      assert.deepEqual(responses.map(r=>r.status).sort(),[200,409]);
+      const results=await Promise.all(responses.map(r=>r.json()));
+
+      assert.equal(results.filter(r=>r.state==='SUCCESS'&&r.delivery==='direct').length,1);assert.equal(posts,2);assert.equal(history.length,2);
+      assert.deepEqual(parent,priorEvidence);assert.notEqual(log.id,parent.id);assert.equal(control.tracking_log_id,log.id);
+      assert.equal(log.insw_request_payload,priorBody);assert.equal(log.metadata.payloadHash,parent.metadata.payloadHash);
+      assert.equal(log.metadata.manual_resend.parent_tracking_id,String(parent.id));assert.equal(log.metadata.manual_resend.commitment,true);
+      assert.equal(log.metadata.manual_resend.operator,actor.user);assert.equal(log.queue_attempt_id,null);assert.equal(control.stock_state,'COMPLETE');
+      assert.equal((await eligible()).size,0);assert.equal((await capitalGoodsResendEvidence(db,1370,[log.id])).size,0);
+      await sendReceipt(db,actor,scope,1,manual);assert.equal(posts,2);
+    }
+
   }finally{INSWIntegrationService.prototype.requestFrozenTransaction=prior;}
 });
 

@@ -4,7 +4,7 @@ import { Prisma } from '@prisma/client';
 import { validateReceipt, decimal, editableInput, realDate } from '../lib/capital-goods-incoming/validation';
 import { saveManualReceipt, saveReceipts, assertEdit, equalReceipt, submitReceipt, editReceipt } from '../lib/capital-goods-incoming/lifecycle';
 import { stockKeys, recoverStock } from '../lib/capital-goods-incoming/stock';
-import { readOwned, sourceInput, headerData, type Owned } from '../lib/capital-goods-incoming/repository';
+import { validateMasters, readOwned, sourceInput, headerData, type Owned } from '../lib/capital-goods-incoming/repository';
 import { project, statusBatch } from '../lib/capital-goods-incoming/status';
 import type { Actor } from '../lib/capital-goods-incoming/contracts';
 process.env.CG_IN_CUTOVER_VERIFIED = 'guards-drained-history-acl-uat'; process.env.CG_IN_ENABLED_COMPANIES = '1310,1370,1380';
@@ -148,14 +148,14 @@ test('stale stock retry cannot mark a newer version failed',async()=>{
  const tx:any={$queryRaw:async(q:any)=>{const s=Array.isArray(q)?q.join(''):q.sql;return s.includes('capital_goods_incoming_controls')?[o.control]:[];},incoming_goods:{findMany:async()=>[o.header]},incoming_good_items:{findMany:async()=>o.items}};
  await assert.rejects(recoverStock({$transaction:async(f:any)=>f(tx),$executeRaw:async()=>{marked=true;}} as never,scope,2),/STALE_VERSION/);assert.equal(marked,false);
 });
-for(const size of [1,100])test(`batched status ${size} current-page tuples uses nine fixed reads, including active business eligibility`,async()=>{
+for(const size of [1,100])test(`batched status ${size} current-page tuples uses four fixed reads for pending owned receipts`,async()=>{
  const {o,scope}=owned();let queries=0;const counted=(f:any)=>async(...args:any[])=>{queries++;return f(...args);};
  const scopes=Array.from({length:size},(_,n)=>({...scope,id:n+1,reference:`FI-1370-261202-${String(n+1).padStart(3,'0')}`}));
  const controls=scopes.map(s=>({...o.control,incoming_good_id:s.id,wms_id:s.reference}));const headers=scopes.map(s=>({...o.header,id:s.id,wms_id:s.reference}));const items=scopes.map(s=>({...o.items[0],incoming_good_id:s.id}));
  const tx:any={$queryRaw:counted((q:any)=>q.sql.includes('stock_daily_snapshot')?[]:q.sql.includes('SELECT c.*')?controls:scopes.map(s=>({id:s.id,date:s.date,conflict:false}))),
   incoming_goods:{findMany:counted(()=>headers)},incoming_good_items:{findMany:counted(()=>items)},companies:{findUnique:counted(()=>({status:'ACTIVE',deleted_at:null,company_type:'SEZ'})),findMany:counted(()=>[{code:1380}])},
   item_types:{findMany:counted(()=>[{item_type_code:'HIBE-M'}])},insw_uom_mapping:{findMany:counted(()=>[{wms_uom:'PCS'}])},stock_daily_snapshot:{findMany:counted(()=>[])}};
- const result=await statusBatch({$transaction:async(f:any)=>f(tx)} as never,actor,scopes);assert.equal(result.receipts.length,size);assert.ok(result.receipts.every(r=>r.owned));assert.equal(queries,9);
+ const result=await statusBatch({$transaction:async(f:any)=>f(tx)} as never,actor,scopes);assert.equal(result.receipts.length,size);assert.ok(result.receipts.every(r=>r.owned));assert.equal(queries,4);
  console.log(`OFFLINE_STATUS_QUERY_COUNT tuples=${size} queries=${queries}`);
 });
 
@@ -167,9 +167,56 @@ for(const size of [1,100])test(`batched observed HTTP status ${size} preserves U
  const tx:any={insw_tracking_log:{findMany:counted(()=>logs)},$queryRaw:counted((q:any)=>q.sql.includes('stock_daily_snapshot')?[]:q.sql.includes('SELECT c.*')?controls:scopes.map(s=>({id:s.id,date:s.date,conflict:false}))),
   incoming_goods:{findMany:counted(()=>headers)},incoming_good_items:{findMany:counted(()=>items)},companies:{findUnique:counted(()=>({status:'ACTIVE',deleted_at:null,company_type:'SEZ'})),findMany:counted(()=>[{code:1380}])},
   item_types:{findMany:counted(()=>[{item_type_code:'HIBE-M'}])},insw_uom_mapping:{findMany:counted(()=>[{wms_uom:'PCS'}])},stock_daily_snapshot:{findMany:counted(()=>[])}};
- const result=await statusBatch({$transaction:async(f:any)=>f(tx)} as never,actor,scopes);assert.equal(result.receipts.length,size);assert.ok(result.receipts.every(r=>r.owned));assert.equal(queries,10);
+ const result=await statusBatch({$transaction:async(f:any)=>f(tx)} as never,actor,scopes);assert.equal(result.receipts.length,size);assert.ok(result.receipts.every(r=>r.owned));assert.equal(queries,5);
  for (const receipt of result.receipts) { assert.equal(receipt.send,'UNKNOWN'); assert.equal(receipt.reason,'DELIVERY_REVIEW_REQUIRED'); assert.equal(receipt.locked,true); assert.equal(receipt.actions.send,false); assert.equal(receipt.observedHttp,receipt.id===1?400:null); }
  console.log(`OFFLINE_OBSERVED_HTTP_QUERY_COUNT tuples=${size} queries=${queries}`);
+});
+
+test('ordinary incoming rows stop at control ownership and company lookup', async () => {
+  const { scope } = owned();
+  let reads = 0;
+  const tx = {
+    $queryRaw: async () => { reads++; return []; },
+    companies: { findUnique: async () => { reads++; return { status: 'ACTIVE', deleted_at: null }; } },
+  };
+  const result = await statusBatch({ $transaction: async (fn: any) => fn(tx) } as never, actor, [scope]);
+  assert.deepEqual(result.receipts, [{ ...scope, owned: false }]);
+  assert.equal(reads, 2);
+});
+
+test('Send candidates still get batched live master and history checks on a mixed page', async t => {
+  for (const [key, value] of Object.entries({
+    CG_IN_SEND_ENABLED_COMPANIES: '1370', INSW_1370_USE_TEST_MODE: 'true',
+    INSW_1370_API_KEY: 'offline', INSW_1370_UNIQUE_KEY_TEST: 'offline',
+  })) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const { o, scope } = owned();
+  const conflictScope = { ...scope, id: 2, reference: 'FI-1370-261202-002' };
+  const ordinary = { ...scope, id: 3, reference: 'ordinary' };
+  const local = [scope, conflictScope];
+  let scans = 0;
+  const tx = {
+    $queryRaw: async (q: Prisma.Sql) => {
+      if (q.sql.includes('SELECT c.*')) return local.map(s => ({ ...o.control, incoming_good_id: s.id, wms_id: s.reference, stock_state: 'COMPLETE' }));
+      if (q.sql.includes('stock_daily_snapshot')) return [];
+      scans++;
+      assert.equal(q.values.includes(JSON.stringify(local)), true);
+      return local.map(s => ({ id: s.id, date: s.date, conflict: s.id === 2 }));
+    },
+    incoming_goods: { findMany: async () => local.map(s => ({ ...o.header, id: s.id, wms_id: s.reference })) },
+    incoming_good_items: { findMany: async () => local.map(s => ({ ...o.items[0], incoming_good_id: s.id })) },
+    companies: { findUnique: async () => ({ status: 'ACTIVE', deleted_at: null, company_type: 'SEZ' }), findMany: async () => [{ code: 1380 }] },
+    item_types: { findMany: async () => [{ item_type_code: 'HIBE-M' }] },
+    insw_uom_mapping: { findMany: async () => [{ wms_uom: 'PCS' }] },
+  };
+  const { receipts } = await statusBatch({ $transaction: async (fn: any) => fn(tx) } as never, actor, [...local, ordinary]);
+  assert.equal(scans, 1);
+  assert.ok(receipts[0].owned && receipts[0].actions.send);
+  assert.ok(receipts[1].owned && !receipts[1].actions.send && receipts[1].reason === 'WMS_HISTORY_RECONCILIATION_REQUIRED');
+  assert.equal(receipts[2].owned, false);
 });
 
 // Transaction doubles verify dispatch/rollback behavior, not PostgreSQL concurrency.
@@ -179,7 +226,19 @@ test('manual omitted FI allocates inside transaction and returns the actual pers
   assert.equal(scopes[0].reference, 'FI-1370-261202-005');
   assert.equal(h.state.headers[0].wms_id, scopes[0].reference);
   assert.equal(h.state.items.length, 1); assert.equal(h.state.controls, 1);
-  assert.equal(h.queries(), 10); // one additional allocation scan, same safety checks
+  assert.equal(h.queries(), 9); // Allocation replaces the exact-reference history scan.
+});
+test('Save without Preview still rejects orphan delivery history before writing', async () => {
+  const h = createDB();
+  const query = h.tx.$queryRaw;
+  h.tx.$queryRaw = async (sql: any) => {
+    if (sql.sql?.includes('SELECT EXISTS(SELECT 1 FROM history')) throw new Error('redundant FI history scan');
+    if (Array.isArray(sql) && sql.join('').includes('AS conflict')) return [{ conflict: true }];
+    return query(sql);
+  };
+  const { wms_id: _reference, ...input } = raw();
+  await assert.rejects(saveManualReceipt(h.db, actor, input), /ORPHAN_HISTORY_REVIEW_REQUIRED/);
+  assert.deepEqual(h.state, { headers: [], items: [], controls: 0 });
 });
 test('manual explicit preview stays exact; invalid supplied FI never allocates; Excel still requires FI', async () => {
   const h = createDB(); const scopes = await saveManualReceipt(h.db, actor, raw());
@@ -226,4 +285,17 @@ test('manual uncertain commit is never retried or classified as a unique collisi
   const { wms_id: _reference, ...input } = raw();
   await assert.rejects(saveManualReceipt(db, actor, input), /lost commit acknowledgement/);
   assert.equal(attempts, 1);
+});
+
+test('batched resend master checks isolate invalid receipts with the same four lookups', async () => {
+  for (const count of [2, 50]) {
+    const h = createDB(); const receipts = Array.from({length:count}, () => validateReceipt(raw(),1370));
+    receipts[1].owner=9999; const invalid=new Set<number>();
+    await validateMasters(h.tx as never,1370,receipts,invalid);
+    assert.deepEqual([...invalid],[1]); assert.equal(h.queries(),4);
+  }
+  const h=createDB(); const bad=validateReceipt(raw(),1370);bad.items[0].uom='MISSING';
+  const invalid=new Set<number>();await validateMasters(h.tx as never,1370,[validateReceipt(raw(),1370),bad],invalid);
+  assert.deepEqual([...invalid],[1]);
+  await assert.rejects(validateMasters(h.tx as never,1370,[bad]),/INACTIVE_TYPE_OR_UOM/);
 });

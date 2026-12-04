@@ -826,7 +826,10 @@ export default function INSWLogsPage() {
           : res.status === 409 ? 'Eligibility changed. Review the refreshed queue state.' : 'Unable to queue manual resend';
         throw new Error([400, 401, 403, 404].includes(res.status) ? (res.status === 400 ? 'A reason (1–500 characters) and manual resend risk acknowledgement are required.' : res.status === 401 ? 'Your session has expired. Sign in again.' : fallback) : data.message || data.error || fallback);
       }
-      toast.success('Manual resend accepted to queue; delivery to INSW is not yet confirmed.');
+      if (data.delivery === 'direct') {
+        if (data.state === 'SUCCESS') toast.success(data.message);
+        else toast.error(data.message);
+      } else toast.success('Manual resend accepted to queue; delivery to INSW is not yet confirmed.');
       handleCloseDetailDialog();
       await fetchLogs();
     } catch (err: any) {

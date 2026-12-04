@@ -21,6 +21,18 @@ export function wmsResendEligible(cycle: Pick<insw_queue_cycle,
     || !Number.isInteger(cycle.max_auto_retry_snapshot) || cycle.max_auto_retry_snapshot < 0 || cycle.max_auto_retry_snapshot > 10
     || !Number.isInteger(cycle.retry_index) || cycle.retry_index < 0 || cycle.retry_index > cycle.max_auto_retry_snapshot
     || cycle.owner_token !== null || cycle.lease_until !== null || !evidence) return false;
+  return resendResponseCategoryEligible(evidence, {
+    held, deliveryState: cycle.delivery_state,
+    rateLimitExhausted: cycle.retry_index === cycle.max_auto_retry_snapshot,
+  });
+}
+
+/** Response policy shared with direct CG IN. Queue-finalizer and exhausted-budget
+ * cases require actual queue context; callers must never synthesize it. */
+export function resendResponseCategoryEligible(evidence: Record<string, unknown>, context: {
+  held?: boolean; deliveryState?: string; rateLimitExhausted?: boolean;
+} = {}) {
+  const { held = false, deliveryState, rateLimitExhausted = false } = context;
   // Permanent rejections have no remaining automatic retry under Option B,
   // even when their numeric budget is nonzero. No classifier is changed here.
   if (evidence.classification === 'PERMANENT_FAILURE') {
@@ -32,13 +44,13 @@ export function wmsResendEligible(cycle: Pick<insw_queue_cycle,
   // target is inactive and this is its latest outcome. A HELD cycle need not
   // itself be completed, and remaining numeric budget is not an auto retry.
   // The same branch recognizes only the durably linked SUPERSEDED parent.
-  if (held && cycle.delivery_state === 'POSSIBLY_STARTED'
+  if (held && deliveryState === 'POSSIBLY_STARTED'
     && evidence.classification === 'TRANSIENT_FAILURE' && evidence.reasonCode === 'REQUEST_TIMEOUT'
     && evidence.responseEvidence === 'UNAVAILABLE' && evidence.adapter === 'WMS_QUEUE_FINALIZER'
     && ['REQUEST', 'BODY'].includes(String(evidence.phase)) && evidence.providerStatus === null) return true;
   // A drained invocation may have no final provider response. This narrow A21
   // case still requires the original finalizer log and completed attempt in SQL.
-  if (held && cycle.delivery_state === 'NOT_STARTED' && evidence.classification === 'UNKNOWN'
+  if (held && deliveryState === 'NOT_STARTED' && evidence.classification === 'UNKNOWN'
     && evidence.reasonCode === 'NOT_STARTED' && evidence.responseEvidence === 'UNAVAILABLE'
     && evidence.adapter === 'WMS_QUEUE_FINALIZER' && evidence.phase === 'PREFLIGHT') return true;
   if (evidence.classification === 'UNKNOWN') {
@@ -46,7 +58,7 @@ export function wmsResendEligible(cycle: Pick<insw_queue_cycle,
       'UNRECOGNIZED_CODE_02', 'CONTRADICTORY_RESPONSE', 'MALFORMED_RESPONSE', 'UNCLASSIFIED_RESPONSE',
     ].includes(String(evidence.reasonCode));
   }
-  return !held && cycle.retry_index === cycle.max_auto_retry_snapshot
+  return !held && rateLimitExhausted
     && evidence.classification === 'TRANSIENT_FAILURE' && evidence.reasonCode === 'RATE_LIMIT_REJECTION'
     && evidence.responseEvidence === 'COMPLETE' && (evidence.providerStatus === false || evidence.providerStatus === null)
     && evidence.providerMessage === 'API rate limit exceeded' && evidence.httpCode === 429;

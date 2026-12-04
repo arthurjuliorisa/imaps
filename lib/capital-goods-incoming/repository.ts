@@ -49,7 +49,7 @@ export function itemData(v: ReceiptInput, scope: Scope) {
     incoming_good_date: new Date(scope.date), qty: new Prisma.Decimal(i.qty), amount: new Prisma.Decimal(i.amount) }));
 }
 /** Batch company/type/UOM and existing identity consistency lookups, independent of receipt count. */
-export async function validateMasters(db: DB, company: number, receipts: ReceiptInput[]) {
+export async function validateMasters(db: DB, company: number, receipts: ReceiptInput[], invalidReceipts?: Set<number>) {
   const owners = [...new Set([company, ...receipts.map(r => r.owner)])];
   const items = receipts.flatMap(r => r.items);
   const [companies, types, mappings, stock] = await Promise.all([
@@ -68,12 +68,19 @@ export async function validateMasters(db: DB, company: number, receipts: Receipt
   }
   if (!companySet.has(company)) fail('INACTIVE_COMPANY_OR_OWNER', 400);
   const inactiveReceipt = receipts.findIndex(r => !companySet.has(r.owner));
-  if (inactiveReceipt >= 0) fail('INACTIVE_COMPANY_OR_OWNER', 400, { receipt: inactiveReceipt + 1, field: 'owner' });
+  if (inactiveReceipt >= 0 && !invalidReceipts) fail('INACTIVE_COMPANY_OR_OWNER', 400, { receipt: inactiveReceipt + 1, field: 'owner' });
+  if (invalidReceipts) receipts.forEach((r, index) => { if (!companySet.has(r.owner)) invalidReceipts.add(index); });
   for (const [receiptIndex, receipt] of receipts.entries()) for (const [itemIndex, i] of receipt.items.entries()) {
     const context = { receipt: receiptIndex + 1, item: itemIndex + 1 };
-    if (!typeSet.has(i.item_type) || !uoms.has(i.uom.toUpperCase())) fail('INACTIVE_TYPE_OR_UOM', 400, { ...context, field: !typeSet.has(i.item_type) ? 'item_type' : 'uom' });
+    if (!typeSet.has(i.item_type) || !uoms.has(i.uom.toUpperCase())) {
+      if (invalidReceipts) invalidReceipts.add(receiptIndex);
+      else fail('INACTIVE_TYPE_OR_UOM', 400, { ...context, field: !typeSet.has(i.item_type) ? 'item_type' : 'uom' });
+    }
     const prior = stockTypes.get(JSON.stringify([i.item_code, i.uom]));
-    if (prior && [...prior].some(t => t !== i.item_type)) fail('ITEM_TYPE_CONFLICT', 400, { ...context, field: 'item_type' });
+    if (prior && [...prior].some(t => t !== i.item_type)) {
+      if (invalidReceipts) invalidReceipts.add(receiptIndex);
+      else fail('ITEM_TYPE_CONFLICT', 400, { ...context, field: 'item_type' });
+    }
   }
 }
 export async function transaction<T>(db: PrismaClient, work: (tx: DB) => Promise<T>): Promise<T> {

@@ -2,7 +2,7 @@ import type { PrismaClient } from '@prisma/client';
 import { assertGate } from './auth';
 import { fail, ReceiptError, type Actor, type ReceiptInput, type Scope } from './contracts';
 import { validateReceipt, editableInput, realDate } from './validation';
-import { assertReferencesUnused, previewReferences, referenceAfter } from './namespace';
+import { assertNoOrphanDelivery, assertReferencesUnused, previewReferences, referenceAfter } from './namespace';
 import { insertReceipts, transaction, validateMasters, readOwned, sourceInput, headerData, itemTuple, itemData } from './repository';
 import { stockKeys } from './stock';
 export function assertEdit(before: ReceiptInput, after: ReceiptInput) {
@@ -57,8 +57,11 @@ async function persistReceipts(db: PrismaClient, actor: Actor, raw: unknown[], a
       // reject one transaction in full. Never retry an uncertain commit.
       const [reference] = await previewReferences(tx, actor.company, [values[0].incoming_date]);
       values[0] = { ...values[0], wms_id: reference };
+      // The next sequence is above every matching reference in the allocation scan.
+      await assertNoOrphanDelivery(tx, actor.company);
+    } else {
+      await assertReferencesUnused(tx, actor.company, values.map(v => v.wms_id));
     }
-    await assertReferencesUnused(tx, actor.company, values.map(v => v.wms_id));
     await validateMasters(tx, actor.company, values);
     return insertReceipts(tx, actor, values, (v, version) => stockKeys(actor.company, v, version));
   }); } catch (error) {

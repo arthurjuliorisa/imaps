@@ -3,15 +3,19 @@ import { Prisma, type PrismaClient } from '@prisma/client';
 import { INSWIntegrationService } from '../services/insw-integration.service';
 import { resolveInswCompanyConfig } from '../config/insw-company-config';
 import { classifyResponse } from '../insw-worker/classification';
-import { ITEM_TYPE_TO_INSW_CATEGORY } from '../types/insw-api.types';
+import { resendResponseCategoryEligible } from '../insw-queue/wms-coordination';
+import { gates } from './auth';
+import { sqlFold } from './namespace';
+import { ITEM_TYPE_TO_INSW_CATEGORY, INSW_ENDPOINTS } from '../types/insw-api.types';
 import { assertGate } from './auth';
-import { fail, type Actor, type Scope, type SendState } from './contracts';
+import { fail, type Actor, type Scope, type SendState, type Control } from './contracts';
 import { readOwned, sourceInput, validateMasters, type DB } from './repository';
 import { assertNoWmsHistory } from './namespace';
 export const sha256 = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex');
 type ResponseEvidence = { state: 'COMPLETE' | 'EMPTY' | 'TOO_LARGE' | 'INCOMPLETE' | 'UNAVAILABLE'; format: 'JSON' | 'TEXT' | null; contentType: string | null; statusText?: string };
 export type Outcome = { state: 'SUCCESS' | 'REJECTED' | 'UNKNOWN'; code: string; http: number | null; bytes: number; observedAt: string;
   response: Prisma.JsonValue; evidence: ResponseEvidence };
+type ResendEvidence = { scope: Scope; version: number; body: string; hash: string; sourceHash: string; mappingHash: string };
 export type Frozen = { body: string; hash: string; claim: string; tracking: string; sourceHash: string; mappingHash: string; destination: 'TEST' | 'REAL' };
 export async function boundedOutcome(response: Response, payload: unknown, signal: AbortSignal): Promise<Outcome> {
   let bytes = 0;
@@ -113,14 +117,129 @@ function assertClaim(o: Awaited<ReturnType<typeof readOwned>>, version: number, 
   const c = o.control;
   if (c.version !== version || c.locked_version !== version || c.lock_kind !== 'SEZ' || c.claim_id !== claim || c.tracking_log_id !== tracking || c.send_state !== state) fail('SEND_CLAIM_MISMATCH');
 }
-export async function sendReceipt(db: PrismaClient, actor: Actor, scope: Scope, version: number) {
+/** Bounded page lookup, also used under the receipt row lock at admission/arm.
+ * No synthetic queue cycle, retry budget or finalizer evidence is introduced. */
+export async function capitalGoodsResendEvidence(db: DB, company: number, ids: bigint[], currentTracking?: bigint) {
+  const eligible = new Map<string, ResendEvidence>();
+  if (!ids.length || ids.length > 100 || !gates(company).send) return eligible;
+  let config: ReturnType<typeof resolveInswCompanyConfig>;
+  try { config = resolveInswCompanyConfig(company); } catch { return eligible; }
+  const logs = await db.insw_tracking_log.findMany({ where: { id: { in: ids }, company_code: company, transaction_type: 'capital_goods_in' } });
+  if (!logs.length) return eligible;
+  const [controls, headers, items, mappings, owner] = await Promise.all([
+    db.capital_goods_incoming_controls.findMany({ where: { company_code: company, incoming_good_id: { in: logs.flatMap(l => l.transaction_id === null ? [] : [l.transaction_id]) } } }),
+    db.incoming_goods.findMany({ where: { company_code: company, id: { in: logs.flatMap(l => l.transaction_id === null ? [] : [l.transaction_id]) }, deleted_at: null } }),
+    db.incoming_good_items.findMany({ where: { incoming_good_company: company, incoming_good_id: { in: logs.flatMap(l => l.transaction_id === null ? [] : [l.transaction_id]) }, deleted_at: null }, orderBy: { id: 'asc' } }),
+    db.insw_uom_mapping.findMany({ where: { is_active: true }, orderBy: { wms_uom: 'asc' } }),
+    db.companies.findUnique({ where: { code: company } }),
+  ]);
+  if (!owner || owner.status !== 'ACTIVE' || owner.deleted_at || owner.company_type !== 'SEZ') return eligible;
+  // Normalize each company history once per batch, rather than rescanning
+  // payloads for every row on the Logs page. Admission repeats this under lock.
+  const safe = await db.$queryRaw<{ id: bigint }[]>(Prisma.sql`
+    WITH p AS MATERIALIZED (SELECT * FROM insw_tracking_log WHERE company_code = ${company} AND id = ANY(${ids}::bigint[])),
+    w AS MATERIALIZED (SELECT action, wms_id, wms_request_payload->>'wms_id' AS payload_id,
+      ${sqlFold(Prisma.sql`wms_id`)} AS ref, ${sqlFold(Prisma.sql`wms_request_payload->>'wms_id'`)} AS payload_ref
+      FROM wms_transmission_logs WHERE company_code = ${company} OR company_code IS NULL OR wms_request_payload->>'company_code' = ${String(company)}),
+    q AS MATERIALIZED (SELECT wms_reference, ${sqlFold(Prisma.sql`wms_reference`)} AS ref,
+      ARRAY(SELECT ${sqlFold(Prisma.sql`value #>> '{}'`)} FROM jsonb_path_query(frozen_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan') v(value)) AS refs
+      FROM insw_queue_cycle WHERE company_code = ${company} AND operation = 'INCOMING'),
+    t AS MATERIALIZED (SELECT id, transaction_type, transaction_id, wms_id, queue_attempt_id, insw_status, sent_at, metadata, insw_request_payload,
+      ${sqlFold(Prisma.sql`wms_id`)} AS ref, ${sqlFold(Prisma.sql`metadata->>'reference'`)} AS metadata_ref,
+      ARRAY(SELECT ${sqlFold(Prisma.sql`value #>> '{}'`)} FROM jsonb_path_query(insw_request_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan') v(value)) AS refs
+      FROM insw_tracking_log WHERE company_code = ${company})
+    SELECT p.id FROM p WHERE
+      NOT EXISTS (SELECT 1 FROM w WHERE w.ref = ${sqlFold(Prisma.sql`p.wms_id`)} OR w.payload_ref = ${sqlFold(Prisma.sql`p.wms_id`)}
+        OR w.action LIKE 'WMS_PROCESS_INCOMING_GOODS%' AND w.wms_id IS NULL AND w.payload_id IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM q WHERE q.wms_reference IS NULL OR q.ref = ${sqlFold(Prisma.sql`p.wms_id`)} OR ${sqlFold(Prisma.sql`p.wms_id`)} = ANY(q.refs))
+      AND NOT EXISTS (SELECT 1 FROM t WHERE t.id <> p.id AND (${currentTracking ?? null}::bigint IS NULL OR t.id <> ${currentTracking ?? null})
+        AND (t.transaction_type IN ('incoming','capital_goods_in') AND (t.transaction_id = p.transaction_id OR t.wms_id IS NULL OR t.wms_id = '')
+          OR t.ref = ${sqlFold(Prisma.sql`p.wms_id`)} OR t.metadata_ref = ${sqlFold(Prisma.sql`p.wms_id`)} OR ${sqlFold(Prisma.sql`p.wms_id`)} = ANY(t.refs))
+        AND NOT ((t.id < p.id AND t.transaction_type = 'capital_goods_in' AND t.transaction_id = p.transaction_id AND t.wms_id = p.wms_id
+          AND t.queue_attempt_id IS NULL AND t.insw_status IN ('FAILED','REJECTED','UNKNOWN') AND t.sent_at IS NOT NULL
+          AND t.metadata->>'provenance' = 'LOCAL_CAPITAL_GOODS_IN_V2'
+          AND t.metadata->>'company' = p.metadata->>'company' AND t.metadata->>'id' = p.metadata->>'id' AND t.metadata->>'reference' = p.metadata->>'reference'
+          AND t.metadata->>'date' = p.metadata->>'date' AND t.metadata->>'version' = p.metadata->>'version'
+          AND t.metadata->>'sourceHash' = p.metadata->>'sourceHash' AND t.metadata->>'mappingHash' = p.metadata->>'mappingHash'
+          AND t.metadata->>'destination' = p.metadata->>'destination' AND t.metadata->>'endpoint' = p.metadata->>'endpoint'
+          AND t.metadata->>'destinationBinding' = p.metadata->>'destinationBinding'
+          AND t.metadata#>>'{capitalGoodsInOutcome,evidence,state}' = 'COMPLETE'
+          AND t.metadata#>>'{capitalGoodsInOutcome,state}' IN ('UNKNOWN','REJECTED')
+          AND t.insw_request_payload = p.insw_request_payload) IS TRUE))`);
+  const safeIds = new Set(safe.map(l => String(l.id)));
+  const controlMap = new Map(controls.map(c => [`${c.incoming_good_id}/${c.incoming_date.toISOString().slice(0,10)}`, c]));
+  const headerMap = new Map(headers.map(h => [`${h.id}/${h.incoming_date.toISOString().slice(0,10)}`, h]));
+  const itemMap = new Map<string, typeof items>();
+  for (const i of items) { const key = `${i.incoming_good_id}/${i.incoming_good_date.toISOString().slice(0,10)}`; const group = itemMap.get(key) ?? []; group.push(i); itemMap.set(key, group); }
+  const mappingHash = sha256(JSON.stringify(mappings));
+  const receipts = headers.flatMap(h => {
+    const c = controlMap.get(`${h.id}/${h.incoming_date.toISOString().slice(0,10)}`);
+    const group = itemMap.get(`${h.id}/${h.incoming_date.toISOString().slice(0,10)}`);
+    return c && group?.length ? [sourceInput({ control: c as unknown as Control, header: h, items: group })] : [];
+  });
+  const invalid = new Set<number>();
+  try { await validateMasters(db, company, receipts, invalid); } catch { return eligible; }
+  const validSources = new Set(receipts.flatMap((r, index) => invalid.has(index) ? [] : [sha256(JSON.stringify(r))]));
+  for (const log of logs) {
+    try {
+      const m = log.metadata as Prisma.JsonObject; const outcome = m?.capitalGoodsInOutcome as Prisma.JsonObject;
+      const evidence = outcome?.evidence as Prisma.JsonObject;
+      const key = `${log.transaction_id}/${m?.date}`; const c = controlMap.get(key); const h = headerMap.get(key); const group = itemMap.get(key);
+      if (log.transaction_id === null || log.insw_activity_code !== '30' || !safeIds.has(String(log.id)) || !c || !h || !group?.length || c.tracking_log_id !== (currentTracking ?? log.id)
+        || c.lock_kind !== 'SEZ' || c.locked_version !== c.version || c.stock_version !== c.version || c.stock_state !== 'COMPLETE'
+        || (!currentTracking && (!['REJECTED','UNKNOWN'].includes(c.send_state) || c.outcome_code !== outcome?.code || c.send_state !== outcome?.state || c.claim_id !== m.claim))
+        || (currentTracking && !['CLAIMED','FROZEN'].includes(c.send_state))
+        || h.wms_id !== log.wms_id || c.wms_id !== log.wms_id || log.queue_attempt_id !== null || log.retry_count !== 0
+        || !['FAILED','UNKNOWN','REJECTED'].includes(log.insw_status) || !log.sent_at || (!c.armed_at && !currentTracking)
+        || m.provenance !== 'LOCAL_CAPITAL_GOODS_IN_V2' || m.company !== company || m.id !== log.transaction_id || m.reference !== log.wms_id || m.version !== c.version
+        || typeof m.claim !== 'string' || !m.armedAt || m.mayInvoke !== true || !m.frozenAt || !m.preparedAt
+        || m.destination !== (config.useTestMode ? 'TEST' : 'REAL') || m.destinationBinding !== sha256(JSON.stringify([company, config.useTestMode, config.apiKey, config.uniqueKey]))
+        || m.endpoint !== (config.useTestMode ? INSW_ENDPOINTS.transaksi.temp : INSW_ENDPOINTS.transaksi.real)
+        || !validSources.has(String(m.sourceHash))
+        || typeof log.insw_request_payload !== 'string' || sha256(log.insw_request_payload) !== m.payloadHash || m.mappingHash !== mappingHash
+        || sha256(JSON.stringify(sourceInput({ control: c as unknown as Control, header: h, items: group }))) !== m.sourceHash
+        || group.some(i => !['HIBE-M','HIBE-E','HIBE-T'].includes(i.item_type))
+        || !['JSON','TEXT'].includes(String(evidence?.format)) || evidence?.state !== 'COMPLETE' || !['UNKNOWN','REJECTED'].includes(String(outcome?.state))
+        || typeof outcome.http !== 'number' || !Number.isInteger(outcome.http) || typeof outcome.observedAt !== 'string'
+        || new Date(outcome.observedAt).getTime() !== log.sent_at.getTime() || !Number.isInteger(outcome.bytes) || Number(outcome.bytes) < 1 || Number(outcome.bytes) > 65536) continue;
+      const times = [m.preparedAt, m.frozenAt, m.armedAt, outcome.observedAt].map(t => typeof t === 'string' ? Date.parse(t) : NaN);
+      if (times.some((t, index) => !Number.isFinite(t) || index > 0 && t < times[index - 1])) continue;
+      const payload = JSON.parse(log.insw_request_payload);
+      if (payload.data?.length !== 1 || payload.data[0].kdKegiatan !== '30' || payload.data[0].dokumenKegiatan?.length !== 1
+        || payload.data[0].dokumenKegiatan[0].nomorDokKegiatan !== log.wms_id) continue;
+      const stored = log.insw_response as Prisma.JsonObject;
+      if (!stored || stored.httpStatus !== outcome.http || stored.httpStatusText !== (evidence.statusText ?? '') || stored.contentType !== evidence.contentType) continue;
+      const response = evidence.format === 'TEXT' ? (stored.data as Prisma.JsonObject)?.rawResponse ?? stored.rawResponse
+        : stored.data !== undefined && Object.keys(stored).every(k => ['data','httpStatus','httpStatusText','contentType'].includes(k)) ? stored.data : stored;
+      // Reuse the direct reader's conservative contradiction handling as well as
+      // the classifier. This is an in-memory Response, never an HTTP request.
+      const verified = await boundedOutcome(new Response(evidence.format === 'TEXT' ? String(response) : JSON.stringify(response), { status: outcome.http }), payload, new AbortController().signal);
+      const classification = classifyResponse(outcome.http, response, payload);
+      if (verified.code !== outcome.code || verified.state !== outcome.state || !resendResponseCategoryEligible({ classification: verified.code === 'CONTRADICTORY_RESPONSE' ? 'UNKNOWN' : classification.kind, reasonCode: outcome.code,
+        responseEvidence: evidence.state, httpCode: outcome.http, providerStatus: response && typeof response === 'object' ? (response as Prisma.JsonObject).status : null })) continue;
+      eligible.set(String(log.id), { scope: { company, id: log.transaction_id, date: String(m.date), reference: log.wms_id! }, version: c.version,
+        body: log.insw_request_payload, hash: String(m.payloadHash), sourceHash: String(m.sourceHash), mappingHash });
+    } catch { /* Corrupt/missing historical evidence never authorizes a successor. */ }
+  }
+  return eligible;
+}
+export async function sendReceipt(db: PrismaClient, actor: Actor, scope: Scope, version: number, manual?: { parent: bigint; reason: string; commitment: boolean }) {
+  if (manual && (manual.commitment !== true || typeof manual.reason !== 'string' || !manual.reason.trim() || manual.reason.length > 500
+    || manual.reason !== manual.reason.trim() || /[\u0000-\u001f]/.test(manual.reason))) fail('MANUAL_RESEND_CONFIRMATION_REQUIRED', 400);
   assertGate(actor.company, true);
-  if (scope.company !== actor.company || ![1370, 1380].includes(actor.company) || !actor.grants.canView || !actor.grants.canCreate || !actor.grants.canEdit) fail('FORBIDDEN', 403);
+  if (scope.company !== actor.company || ![1370, 1380].includes(actor.company) || !actor.grants.canView || (!manual && !actor.grants.canCreate) || !actor.grants.canEdit) fail('FORBIDDEN', 403);
   const config = resolveInswCompanyConfig(actor.company);
   const destination = config.useTestMode ? 'TEST' : 'REAL';
   const service = new INSWIntegrationService(config.apiKey, config.uniqueKey, config.useTestMode);
   const claim = randomUUID(); let tracking = BigInt(0); let initialHash = '';
-  const common = metadata(scope, version, claim, destination);
+  const common = { ...metadata(scope, version, claim, destination),
+    endpoint: config.useTestMode ? INSW_ENDPOINTS.transaksi.temp : INSW_ENDPOINTS.transaksi.real,
+    // Bind the destination account without persisting its secret unique key.
+    destinationBinding: sha256(JSON.stringify([actor.company, config.useTestMode, config.apiKey, config.uniqueKey])),
+    ...(manual ? { manual_resend: { parent_tracking_id: String(manual.parent), reason: manual.reason, commitment: true,
+      operator: actor.user, authorized_at: new Date().toISOString() } } : {}),
+  };
+  let parent: ResendEvidence | undefined;
   let armedMetadata: Prisma.JsonObject = {};
   const txRun = <T>(f: (tx: DB) => Promise<T>) => db.$transaction(f, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   const checkConfig = () => {
@@ -131,22 +250,30 @@ export async function sendReceipt(db: PrismaClient, actor: Actor, scope: Scope, 
   return performSingleAttempt({
     claim: () => txRun(async tx => {
       const o = await readOwned(tx, scope, true);
-      if (o.control.send_state !== 'NONE' || o.control.lock_kind) return false;
+      if (manual) {
+        await tx.$queryRaw`SELECT id FROM insw_tracking_log WHERE id = ${manual.parent} AND company_code = ${scope.company} FOR UPDATE`;
+        parent = (await capitalGoodsResendEvidence(tx, actor.company, [manual.parent])).get(String(manual.parent));
+        if (!parent || parent.version !== version || parent.scope.id !== scope.id || parent.scope.date !== scope.date || parent.scope.reference !== scope.reference || parent.scope.company !== scope.company) return false;
+      } else if (o.control.send_state !== 'NONE' || o.control.lock_kind) return false;
       if (o.control.version !== version || o.control.stock_state !== 'COMPLETE' || o.control.stock_version !== version
         || o.items.some(i => !['HIBE-M','HIBE-E','HIBE-T'].includes(i.item_type))) fail('SEND_NOT_ELIGIBLE');
-      const company = await tx.companies.findUnique({ where: { code: actor.company } });
-      if (!company || company.status !== 'ACTIVE' || company.deleted_at || company.company_type !== 'SEZ') fail('ACTIVE_SEZ_REQUIRED');
-      await validateMasters(tx, actor.company, [sourceInput(o)]);
-      await assertNoWmsHistory(tx, scope.company, scope.reference, scope.id);
+      if (!manual) {
+        const company = await tx.companies.findUnique({ where: { code: actor.company } });
+        if (!company || company.status !== 'ACTIVE' || company.deleted_at || company.company_type !== 'SEZ') fail('ACTIVE_SEZ_REQUIRED');
+        await validateMasters(tx, actor.company, [sourceInput(o)]);
+        await assertNoWmsHistory(tx, scope.company, scope.reference, scope.id);
+      }
       initialHash = sha256(JSON.stringify(sourceInput(o)));
       const log = await tx.insw_tracking_log.create({ data: { transaction_type: 'capital_goods_in', transaction_id: scope.id,
         company_code: scope.company, wms_id: scope.reference, insw_activity_code: '30', insw_status: 'CLAIMED', queue_attempt_id: null,
         retry_count: 0, metadata: { ...common, sourceHash: initialHash, claimedAt: new Date().toISOString() } } });
       tracking = log.id;
       const count = await tx.$executeRaw`UPDATE capital_goods_incoming_controls SET send_state = 'CLAIMED', claim_id = ${claim}::uuid,
-        tracking_log_id = ${tracking}, claimed_at = now(), lock_kind = 'SEZ', locked_version = version, locked_by = ${actor.user}, locked_at = now(), updated_at = now(), updated_by = ${actor.user}
+        tracking_log_id = ${tracking}, claimed_at = now(), armed_at = NULL, outcome_code = NULL, outcome_at = NULL, lock_kind = 'SEZ', locked_version = version, locked_by = COALESCE(locked_by, ${actor.user}), locked_at = COALESCE(locked_at, now()), updated_at = now(), updated_by = ${actor.user}
         WHERE company_code = ${scope.company} AND incoming_good_id = ${scope.id} AND incoming_date = ${scope.date}::date AND wms_id = ${scope.reference}
-          AND version = ${version} AND send_state = 'NONE' AND lock_kind IS NULL`;
+          AND version = ${version} AND ${manual
+            ? Prisma.sql`tracking_log_id = ${manual.parent} AND send_state IN ('REJECTED','UNKNOWN') AND lock_kind = 'SEZ'`
+            : Prisma.sql`send_state = 'NONE' AND lock_kind IS NULL`}`;
       if (count !== 1) fail('CLAIM_CONFLICT');
       return true;
     }),
@@ -154,17 +281,23 @@ export async function sendReceipt(db: PrismaClient, actor: Actor, scope: Scope, 
       checkConfig();
       const o = await readOwned(tx, scope, true); assertClaim(o, version, claim, 'CLAIMED', tracking);
       if (sha256(JSON.stringify(sourceInput(o))) !== initialHash) fail('SOURCE_CHANGED');
-      await assertNoWmsHistory(tx, scope.company, scope.reference, scope.id, tracking);
+      if (!manual) await assertNoWmsHistory(tx, scope.company, scope.reference, scope.id, tracking);
       const mappings = await tx.insw_uom_mapping.findMany({ where: { is_active: true }, orderBy: { wms_uom: 'asc' } });
-      const converter = new INSWIntegrationService(config.apiKey, config.uniqueKey, config.useTestMode, tx);
-      const payload = await converter.convertPemasukanToINSW(scope.company, [scope.id], scope.date);
-      const docs = payload.data[0]?.dokumenKegiatan;
-      if (payload.data.length !== 1 || docs?.length !== 1 || docs[0].nomorDokKegiatan !== scope.reference) fail('PAYLOAD_LINKAGE_MISMATCH');
-      const uoms = new Map(mappings.map(m => [m.wms_uom.toUpperCase(), m.insw_uom]));
-      const expected = o.items.map(i => JSON.stringify([ITEM_TYPE_TO_INSW_CATEGORY[i.item_type], i.item_code, i.item_name, Number(i.qty), uoms.get(i.uom.toUpperCase()), Number(i.amount)])).sort();
-      const actual = docs[0].barangTransaksi.map(i => JSON.stringify([i.kdKategoriBarang, i.kdBarang, i.uraianBarang, i.jumlah, i.kdSatuan, i.nilai])).sort();
-      if (JSON.stringify(actual) !== JSON.stringify(expected)) fail('INCOMPLETE_PAYLOAD_COVERAGE');
-      const body = JSON.stringify(payload);
+      let body: string;
+      if (manual) {
+        if (!parent || parent.sourceHash !== initialHash || parent.mappingHash !== sha256(JSON.stringify(mappings))) fail('RESEND_EVIDENCE_CHANGED');
+        body = parent.body;
+      } else {
+        const converter = new INSWIntegrationService(config.apiKey, config.uniqueKey, config.useTestMode, tx);
+        const payload = await converter.convertPemasukanToINSW(scope.company, [scope.id], scope.date);
+        const docs = payload.data[0]?.dokumenKegiatan;
+        if (payload.data.length !== 1 || docs?.length !== 1 || docs[0].nomorDokKegiatan !== scope.reference) fail('PAYLOAD_LINKAGE_MISMATCH');
+        const uoms = new Map(mappings.map(m => [m.wms_uom.toUpperCase(), m.insw_uom]));
+        const expected = o.items.map(i => JSON.stringify([ITEM_TYPE_TO_INSW_CATEGORY[i.item_type], i.item_code, i.item_name, Number(i.qty), uoms.get(i.uom.toUpperCase()), Number(i.amount)])).sort();
+        const actual = docs[0].barangTransaksi.map(i => JSON.stringify([i.kdKategoriBarang, i.kdBarang, i.uraianBarang, i.jumlah, i.kdSatuan, i.nilai])).sort();
+        if (JSON.stringify(actual) !== JSON.stringify(expected)) fail('INCOMPLETE_PAYLOAD_COVERAGE');
+        body = JSON.stringify(payload);
+      }
       const f: Frozen = { body, hash: sha256(body), claim, tracking: String(tracking), sourceHash: initialHash,
         mappingHash: sha256(JSON.stringify(mappings)), destination };
       const log = await tx.insw_tracking_log.updateMany({ where: { id: tracking, transaction_type: 'capital_goods_in', company_code: scope.company, transaction_id: scope.id, wms_id: scope.reference, insw_status: 'CLAIMED' },
@@ -178,13 +311,17 @@ export async function sendReceipt(db: PrismaClient, actor: Actor, scope: Scope, 
     arm: f => txRun(async tx => {
       checkConfig();
       const o = await readOwned(tx, scope, true); assertClaim(o, version, claim, 'FROZEN', tracking);
-      await assertNoWmsHistory(tx, scope.company, scope.reference, scope.id, tracking);
+      if (manual) {
+        const verified = (await capitalGoodsResendEvidence(tx, actor.company, [manual.parent], tracking)).get(String(manual.parent));
+        if (!verified || verified.body !== f.body || verified.hash !== f.hash) fail('RESEND_EVIDENCE_CHANGED');
+      } else await assertNoWmsHistory(tx, scope.company, scope.reference, scope.id, tracking);
       if (sha256(JSON.stringify(sourceInput(o))) !== f.sourceHash) fail('SOURCE_CHANGED');
       const log = await tx.insw_tracking_log.findUniqueOrThrow({ where: { id: tracking } });
       const m = log.metadata as Record<string, unknown>;
       if (log.transaction_type !== 'capital_goods_in' || log.company_code !== scope.company || log.transaction_id !== scope.id || log.wms_id !== scope.reference || log.queue_attempt_id !== null
         || log.retry_count !== 0 || log.insw_status !== 'FROZEN' || log.insw_request_payload !== f.body || sha256(f.body) !== f.hash
         || m.provenance !== 'LOCAL_CAPITAL_GOODS_IN_V2' || m.company !== scope.company || m.id !== scope.id || m.reference !== scope.reference || m.version !== version
+        || m.destinationBinding !== common.destinationBinding || m.endpoint !== common.endpoint
         || m.claim !== claim || m.payloadHash !== f.hash || m.sourceHash !== f.sourceHash || m.mappingHash !== f.mappingHash || m.destination !== destination || m.date !== scope.date) fail('FROZEN_EVIDENCE_MISMATCH');
       const armedAt = new Date().toISOString();
       armedMetadata = { ...(log.metadata as Prisma.JsonObject), armedAt, mayInvoke: true };
