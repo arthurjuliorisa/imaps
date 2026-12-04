@@ -12,7 +12,7 @@ function harness(failure = '', response = new Response(JSON.stringify({ status: 
     request: async (bytes: string) => { requests++; assert.equal(bytes, body); if (failure === 'transport') throw Error('timeout'); return response; },
     outcome: async (_f: Frozen, o: Outcome) => { if (failure === 'outcome') throw Error('lost outcome'); state = o.state; },
     preparationFailed: async () => { if (state !== 'ARMED') state = 'PREP_FAILED'; },
-    repairSuccess: async () => { repair++; },
+    repairSuccess: async (_f: Frozen, _o: Outcome) => { repair++; },
   };
   return { steps, count: () => requests, state: () => state, repairs: () => repair };
 }
@@ -33,20 +33,76 @@ test('transport failure is UNKNOWN and never retryable', async () => { const h =
 const cases: [number, unknown, string][] = [[200,{ status:true },'SUCCESS'],[400,{status:false,code:'02',message:'data barang MACHINE-1 tidak ada'},'REJECTED'],[401,{status:false},'REJECTED'],[429,{message:'API rate limit exceeded'},'REJECTED'],[400,{status:false,code:'02',message:'Atas nomor dokumen kegiatan FI-1370-261202-001 sudah pernah dikirim.'},'UNKNOWN'],[500,{status:true},'UNKNOWN'],[200,{status:true,code:'02'},'UNKNOWN'],[200,{status:true,success:false},'UNKNOWN'],[200,{status:true,errors:['error']},'UNKNOWN'],[200,{},'UNKNOWN']];
 for (const [http, body, expected] of cases) test(`reviewed classifier ${http}/${JSON.stringify(body)} => ${expected}`, async () => {
   const outcome = await boundedOutcome(new Response(JSON.stringify(body), { status: http }), payload, new AbortController().signal);
-  assert.equal(outcome.state, expected); assert.equal(JSON.stringify(outcome).includes('message'), false);
+  assert.equal(outcome.state, expected); assert.deepEqual(outcome.response, body); assert.equal(outcome.evidence.state, 'COMPLETE');
 });
 test('streamed overflow cancels and bounds persisted evidence', async () => {
   let cancelled = false; const stream = new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(33000)); }, cancel() { cancelled = true; } });
   const outcome = await boundedOutcome(new Response(stream), payload, new AbortController().signal);
-  assert.equal(outcome.code, 'RESPONSE_LIMIT'); assert.equal(cancelled, true); assert.ok(JSON.stringify(outcome).length < 250);
+  assert.equal(outcome.code, 'RESPONSE_LIMIT'); assert.equal(cancelled, true); assert.ok(JSON.stringify(outcome).length < 350);
+  assert.equal(outcome.response, null); assert.equal(outcome.evidence.state, 'TOO_LARGE');
 });
 test('cancelled response cannot claim delivery success', async () => {
   const controller = new AbortController(); controller.abort();
   const r = await boundedOutcome(new Response(new ReadableStream({ start() {} })), payload, controller.signal);
   assert.equal(r.state, 'UNKNOWN');
+  assert.equal(r.response, null); assert.equal(r.evidence.state, 'INCOMPLETE');
 });
 
-test('production Send persists one exact frozen request, local provenance and claim across repeated commands', async () => {
+for (const raw of ['{"status":false,"message":', '<html>Bad Request</html>', 'API rate limit exceeded']) {
+  test(`non-JSON provider content is retained truthfully: ${raw}`, async () => {
+    const outcome = await boundedOutcome(new Response(raw, { status: 400 }), payload, new AbortController().signal);
+    assert.deepEqual(outcome.response, { rawResponse: raw }); assert.equal(outcome.evidence.format, 'TEXT');
+    assert.equal(outcome.evidence.state, 'COMPLETE'); assert.equal(outcome.state, 'UNKNOWN');
+  });
+}
+test('empty and JSON null evidence are distinct, neither fabricates a provider message', async () => {
+  const empty = await boundedOutcome(new Response(null, { status: 400 }), payload, new AbortController().signal);
+  const jsonNull = await boundedOutcome(Response.json(null, { status: 400 }), payload, new AbortController().signal);
+  assert.equal(empty.evidence.state, 'EMPTY'); assert.equal(empty.response, null);
+  assert.equal(jsonNull.evidence.state, 'COMPLETE'); assert.equal(jsonNull.evidence.format, 'JSON'); assert.equal(jsonNull.response, null);
+});
+test('broken response stream retains no fabricated complete response', async () => {
+  let pulls = 0;
+  const stream = new ReadableStream({ pull(c) { if (pulls++ === 0) c.enqueue(new TextEncoder().encode('{"status":')); else c.error(Error('truncated')); } });
+  const outcome = await boundedOutcome(new Response(stream), payload, new AbortController().signal);
+  assert.equal(outcome.code, 'RESPONSE_READ_FAILED'); assert.equal(outcome.evidence.state, 'INCOMPLETE'); assert.equal(outcome.response, null);
+});
+test('exact response limit is retained, overflow is never parsed or persisted as complete', async () => {
+  const raw = JSON.stringify({ status: true, padding: 'x'.repeat(65508) });
+  assert.equal(Buffer.byteLength(raw), 65536);
+  const complete = await boundedOutcome(new Response(raw), payload, new AbortController().signal);
+  assert.equal(complete.state, 'SUCCESS'); assert.equal(complete.evidence.state, 'COMPLETE'); assert.deepEqual(complete.response, JSON.parse(raw));
+  const overflow = await boundedOutcome(new Response(raw + ' '), payload, new AbortController().signal);
+  assert.equal(overflow.code, 'RESPONSE_LIMIT'); assert.equal(overflow.response, null);
+});
+test('transport unavailability persists diagnostic evidence once without an invented provider response', async () => {
+  const h = harness('transport'); let outcome: Outcome | undefined;
+  const save = h.steps.outcome; h.steps.outcome = async (f, o) => { outcome = o; await save(f, o); };
+  await performSingleAttempt(h.steps); await performSingleAttempt(h.steps);
+  assert.equal(h.count(), 1); assert.equal(outcome?.response, null); assert.equal(outcome?.evidence.state, 'UNAVAILABLE');
+});
+test('raw transaction transport seam sends exact UTF-8 frozen bytes with unchanged hash', async () => {
+  const { INSWIntegrationService } = await import('../lib/services/insw-integration.service');
+  const service = new INSWIntegrationService('synthetic-only', 'synthetic-only', true);
+  const body = ' { "data": [{"namaEntitas":"Mesin ü <text>"}] }\n'; const hash = sha256(body); let calls = 0;
+  await service.requestFrozenTransaction(body, new AbortController().signal, async (_endpoint, init) => {
+    calls++; assert.deepEqual(Buffer.from(init.body as string), Buffer.from(body)); assert.equal(sha256(init.body as string), hash);
+    assert.equal(init.method, 'POST'); assert.equal((init.headers as Record<string, string>)['Content-Type'], 'application/json');
+    return Response.json({ status: true });
+  });
+  assert.equal(calls, 1); assert.equal(sha256(body), hash);
+});
+
+const providerCases: { http: number; response: { status: boolean; code: string; message: string; data?: object; httpStatus?: number; httpStatusText?: string }; state: string; code: string; bookkeepingFailure?: boolean; conflict?: boolean }[] = [
+  { http: 200, response: { status: true, code: '01', message: 'Data berhasil dikirim', data: { id: 'synthetic-response' } }, state: 'SUCCESS', code: 'REMOTE_SUCCESS' },
+  { http: 400, response: { status: false, code: '02', message: 'data barang MACHINE tidak ada' }, state: 'REJECTED', code: 'MISSING_ITEM_VALIDATION' },
+  { http: 400, response: { status: false, code: '02', message: 'Data belum diproses.' }, state: 'UNKNOWN', code: 'UNRECOGNIZED_CODE_02' },
+  { http: 400, response: { status: false, code: '02', message: 'Data belum diproses.' }, state: 'UNKNOWN', code: 'UNRECOGNIZED_CODE_02', bookkeepingFailure: true },
+  { http: 200, response: { status: true, code: '01', message: 'Data berhasil dikirim' }, state: 'SUCCESS', code: 'REMOTE_SUCCESS', bookkeepingFailure: true },
+  { http: 400, response: { status: false, code: '02', message: 'Data belum diproses.', httpStatus: 999, httpStatusText: 'provider value', data: { retained: true } }, state: 'UNKNOWN', code: 'UNRECOGNIZED_CODE_02', conflict: true },
+  { http: 400, response: { status: false, code: '02', message: 'Validasi dokumen kegiatan gagal' }, state: 'UNKNOWN', code: 'UNRECOGNIZED_CODE_02' },
+];
+for (const provider of providerCases) test(`production Send atomically retains ${provider.state}/${provider.code} with exact frozen bytes and no repeat (bookkeepingFailure=${!!provider.bookkeepingFailure})`, async () => {
   const { sendReceipt } = await import('../lib/capital-goods-incoming/send');
   const { INSWIntegrationService } = await import('../lib/services/insw-integration.service');
   const { Prisma } = await import('@prisma/client');
@@ -56,7 +112,7 @@ test('production Send persists one exact frozen request, local provenance and cl
   const control:any={company_code:1370,incoming_good_id:7,incoming_date:new Date(scope.date),wms_id:scope.reference,version:1,stock_version:1,stock_state:'COMPLETE',remaining_keys:[],send_state:'NONE',lock_kind:null,claim_id:null,tracking_log_id:null};
   const header:any={id:7,company_code:1370,wms_id:scope.reference,incoming_date:new Date(scope.date),owner:1380,customs_document_type:null,ppkek_number:'N',customs_registration_date:null,is_non_facility:true,incoming_evidence_number:'EV',invoice_number:null,invoice_date:null,shipper_name:'Supplier'};
   const items:any[]=[{id:1,incoming_good_id:7,incoming_good_company:1370,incoming_good_date:new Date(scope.date),item_type:'HIBE-M',item_code:'MACHINE',item_name:'Machine',hs_code:null,uom:'PCS',qty:new Prisma.Decimal('1.125'),currency:'IDR',amount:new Prisma.Decimal('123.4567')}];
-  let log:any;let posts=0;let posted='';let originalClaim='';
+  let log:any;let posts=0;let posted='';let originalClaim='';let trackingReads=0;let outcomeWrites=0;
   const tx:any={
     $queryRaw:async(q:any)=>{const sql=Array.isArray(q)?q.join(''):q.sql;return sql.includes('SELECT * FROM capital_goods_incoming_controls')?[control]:sql.includes('AS conflict')?[{conflict:false}]:[];},
     $queryRawUnsafe:async()=>[{id:7,wms_id:scope.reference,company_code:1370,company_name:'Receiving',customs_document_type:null,cust_doc_registration_no:'N',reg_date:null,is_non_facility:true,doc_number:'EV',doc_date:new Date(scope.date),shipper_name:'Supplier',type_code:'HIBE-M',item_code:'MACHINE',item_name:'Machine',unit:'PCS',quantity:items[0].qty,value_amount:items[0].amount}],
@@ -70,17 +126,80 @@ test('production Send persists one exact frozen request, local provenance and cl
     companies:{findUnique:async()=>({status:'ACTIVE',deleted_at:null,company_type:'SEZ'}),findMany:async()=>[{code:1370},{code:1380}]},
     item_types:{findMany:async()=>[{item_type_code:'HIBE-M'}]},stock_daily_snapshot:{findMany:async()=>[]},
     insw_uom_mapping:{findMany:async()=>[{wms_uom:'PCS',insw_uom:'PCE',is_active:true}]},
-    insw_tracking_log:{create:async({data}:any)=>{assert.equal(log,undefined);log={id:BigInt(9),...data};return log;},findUniqueOrThrow:async()=>log,
-      updateMany:async({where,data}:any)=>{if(log.insw_status!==where.insw_status)return{count:0};Object.assign(log,data);return{count:1};},update:async({data}:any)=>{Object.assign(log,data);return log;}},
+    insw_tracking_log:{create:async({data}:any)=>{assert.equal(log,undefined);log={id:BigInt(9),...data};return log;},findUniqueOrThrow:async()=>{trackingReads++;return log;},
+      updateMany:async({where,data}:any)=>{if(log.insw_status!==where.insw_status)return{count:0};if(where.insw_status==='ARMED'){outcomeWrites++;if(provider.bookkeepingFailure && outcomeWrites===1)throw Error('offline bookkeeping failed');assert.deepEqual(provider.conflict ? data.insw_response.data : Object.fromEntries(Object.entries(data.insw_response).filter(([key])=>!['httpStatus','httpStatusText','contentType'].includes(key))),provider.response);assert.equal(data.insw_response.httpStatus,provider.http);assert.equal(data.insw_response.httpStatusText,provider.http===400?'Bad Request':'OK');assert.equal(data.insw_response.contentType,'application/json; charset=utf-8');assert.equal(data.insw_status,provider.state==='SUCCESS'?'SUCCESS':'FAILED');assert.equal(data.metadata.capitalGoodsInOutcome.code,provider.code);assert.equal(data.metadata.capitalGoodsInOutcome.state,provider.state);}Object.assign(log,data);return{count:1};},update:async({data}:any)=>{Object.assign(log,data);return log;}},
   };
   let tail=Promise.resolve();const db:any={$transaction:(fn:any)=>{const run=tail.then(()=>fn(tx));tail=run.catch(()=>undefined);return run;},insw_tracking_log:tx.insw_tracking_log};
   const prior=INSWIntegrationService.prototype.requestFrozenTransaction;
-  INSWIntegrationService.prototype.requestFrozenTransaction=async function(body:string){posts++;posted=body;assert.equal(control.send_state,'ARMED');assert.equal(log.insw_status,'ARMED');return new Response('{"status":true}');};
+  INSWIntegrationService.prototype.requestFrozenTransaction=async function(body:string){posts++;posted=body;assert.equal(control.send_state,'ARMED');assert.equal(log.insw_status,'ARMED');return new Response(JSON.stringify(provider.response),{status:provider.http,statusText:provider.http===400?'Bad Request':'OK',headers:{'content-type':'application/json; charset=utf-8'}});};
   try{
-    const result=await sendReceipt(db,actor,scope,1);assert.equal(result.state,'SUCCESS', JSON.stringify({ result, controlState: control.send_state, logState: log?.insw_status, posts }));assert.equal(posts,1);
+    const result=await sendReceipt(db,actor,scope,1);assert.equal(result.state,provider.bookkeepingFailure?'UNKNOWN':provider.state, JSON.stringify({ result, controlState: control.send_state, logState: log?.insw_status, posts }));assert.equal(posts,1);
     assert.equal(log.insw_request_payload,posted);assert.equal(log.metadata.payloadHash,sha256(posted));assert.equal(log.metadata.provenance,'LOCAL_CAPITAL_GOODS_IN_V2');
     assert.equal(log.metadata.claim,originalClaim);assert.equal(log.metadata.date,scope.date);assert.equal(log.transaction_type,'capital_goods_in');assert.equal(log.queue_attempt_id,null);assert.equal(log.retry_count,0);assert.equal(log.metadata.destination,'TEST');
-    assert.equal(JSON.stringify(log.metadata).includes('offline-only-synthetic'),false);assert.equal(log.insw_response.state,'SUCCESS');
+    assert.equal(JSON.stringify(log.metadata).includes('offline-only-synthetic'),false);
+    if (!provider.bookkeepingFailure || provider.state === 'SUCCESS') {
+      assert.deepEqual(provider.conflict ? log.insw_response.data : Object.fromEntries(Object.entries(log.insw_response).filter(([key])=>!['httpStatus','httpStatusText','contentType'].includes(key))),provider.response);
+      assert.equal(log.insw_response.httpStatus,provider.http);assert.equal(log.insw_response.httpStatusText,provider.http===400?'Bad Request':'OK');
+      assert.equal(log.insw_response.contentType,'application/json; charset=utf-8');
+      assert.equal(log.insw_error,provider.bookkeepingFailure?'CONTROL_BOOKKEEPING_REVIEW_REQUIRED':provider.state==='SUCCESS'?null:provider.response.message);
+      assert.equal(log.metadata.capitalGoodsInOutcome.http,provider.http);assert.equal(log.metadata.capitalGoodsInOutcome.state,provider.state);
+      assert.equal(log.metadata.capitalGoodsInOutcome.evidence.state,'COMPLETE');assert.equal('response' in log.metadata.capitalGoodsInOutcome,false);
+      assert.equal(log.insw_status,provider.state==='SUCCESS'?'SUCCESS':'FAILED');
+    } else { assert.equal(log.insw_status,'ARMED');assert.equal(log.insw_response,undefined);assert.equal(log.metadata.capitalGoodsInOutcome,undefined); }
+    assert.ok(log.metadata.frozenAt);assert.ok(log.metadata.armedAt);assert.equal(log.metadata.mayInvoke,true);assert.equal(trackingReads,1);
+    assert.equal(outcomeWrites,provider.bookkeepingFailure && provider.state==='SUCCESS'?2:1);
+    assert.equal(control.send_state,provider.bookkeepingFailure?'ARMED':provider.state);assert.equal(control.lock_kind,'SEZ');
     await sendReceipt(db,actor,scope,1);assert.equal(posts,1);assert.equal(control.claim_id,originalClaim);
   }finally{INSWIntegrationService.prototype.requestFrozenTransaction=prior;}
+});
+
+for (const response of [Response.json({ code: '02', status: false, message: 'Data belum diproses.' }, { status: 400 }), Response.json({ status: false }, { status: 401 })]) {
+  test(`lost non-success outcome ${response.status} stays locked for review without expanded repair or another invocation`, async () => {
+    const h = harness('outcome', response);
+    assert.deepEqual(await performSingleAttempt(h.steps), { state: 'UNKNOWN', code: 'OUTCOME_REVIEW_REQUIRED' });
+    await performSingleAttempt(h.steps);
+    assert.equal(h.count(), 1); assert.equal(h.repairs(), 0); assert.equal(h.state(), 'ARMED');
+  });
+}
+
+test('reported fixture preserves direct response evidence with separate actual HTTP metadata', async () => {
+  const { INSWIntegrationService } = await import('../lib/services/insw-integration.service');
+  const provider = { code: '02', status: false, message: 'Data belum diproses.' };
+  const makeResponse = () => new Response(JSON.stringify(provider), { status: 400, statusText: 'Bad Request', headers: { 'content-type': 'application/json; charset=utf-8' } });
+  const outcome = await boundedOutcome(makeResponse(), payload, new AbortController().signal);
+  // Exercise the existing production reader used by Scrap postPemasukan, offline.
+  const direct = await (new INSWIntegrationService('synthetic', 'synthetic', true) as any).readINSWResponse(makeResponse());
+  assert.deepEqual(outcome.response, provider);
+  assert.equal(outcome.http, direct.httpStatus); assert.equal(outcome.evidence.statusText, direct.httpStatusText);
+  assert.equal(outcome.evidence.contentType, direct.contentType);
+  assert.deepEqual(direct, { ...provider, httpStatus: 400, httpStatusText: 'Bad Request', contentType: 'application/json; charset=utf-8' });
+  assert.deepEqual(outcome.response, provider); assert.equal(outcome.state, 'UNKNOWN');
+});
+
+test('protected direct reader retains existing success, JSON, text and malformed response behavior', async () => {
+  const { INSWIntegrationService } = await import('../lib/services/insw-integration.service');
+  const service = new INSWIntegrationService('synthetic', 'synthetic', true) as any;
+  for (const [raw, http, contentType, expected] of [
+    ['{"status":true}', 200, 'application/json', { status: true }],
+    ['null', 200, 'text/plain', null],
+    ['{"status":false,"message":"Failed"}', 400, 'application/json', { status: false, message: 'Failed', httpStatus: 400, httpStatusText: 'Bad Request', contentType: 'application/json' }],
+    ['broken', 400, 'application/json', { code: '400', status: false, message: 'Bad Request', data: null, httpStatus: 400, httpStatusText: 'Bad Request', contentType: 'application/json', rawResponse: 'broken' }],
+  ] as const) {
+    assert.deepEqual(await service.readINSWResponse(new Response(raw, { status: http, statusText: http === 400 ? 'Bad Request' : 'OK', headers: { 'content-type': contentType } })), expected);
+  }
+  await assert.rejects(service.readINSWResponse(new Response('broken', { status: 200 })));
+});
+
+test('transport deadline retains UNKNOWN without inventing HTTP evidence or permitting a second send', async () => {
+  const h = harness(); let retained: Outcome | undefined;
+  h.steps.request = async (_body: string, signal?: AbortSignal) => {
+    await new Promise((_resolve, reject) => signal!.addEventListener('abort', () => reject(Error('timeout')), { once: true }));
+    throw Error('unreachable');
+  };
+  const save = h.steps.outcome;
+  h.steps.outcome = async (f, o) => { retained = o; await save(f, o); };
+  await performSingleAttempt(h.steps, 1);
+  assert.equal(retained?.state, 'UNKNOWN'); assert.equal(retained?.code, 'DEADLINE_OR_CANCELLATION');
+  assert.equal(retained?.http, null); assert.equal(retained?.response, null); assert.equal(retained?.evidence.state, 'UNAVAILABLE');
+  assert.equal((await performSingleAttempt(h.steps)).code, 'EXISTING_CLAIM_READ_STATUS');
 });

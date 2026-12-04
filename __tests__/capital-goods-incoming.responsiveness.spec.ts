@@ -144,3 +144,25 @@ test('toolbar order and visual props match the actual Scrap source while retaini
   assert.match(cg[0].source, /!incomingStatus.create/); assert.match(cg[2].source, /!incomingStatus.create/);
   assert.match(cg[1].source, /onClick=\{handleAddOut\}/); assert.match(cg[3].source, /onClick=\{handleImportExcel\}/);
 });
+
+test('receipt modal shows Failed separately from UNKNOWN delivery and keeps Send disabled', () => {
+  const h = component();
+  const tree = h.render(() => h.exports.ReceiptStatus({ value: { ...value, send: 'UNKNOWN', observedHttp: 400, locked: true,
+    reason: 'DELIVERY_REVIEW_REQUIRED', stock: 'COMPLETE', actions: { edit: false, stockRetry: false, submit: false, send: false } },
+    invalidate: () => true, refresh: async () => value, onSuccess() {} }));
+  const text = JSON.stringify(nodes(tree).filter(n => n.type === 'Typography').map(n => n.props.children));
+  assert.match(text, /Failed/); assert.match(text, /UNKNOWN/);
+  assert.equal(button(tree, 'SEZ Send').props.disabled, true);
+  assert.match(nodes(tree).find(n => n.type === 'IconButton').props['aria-label'], /INSW Failed · Delivery UNKNOWN/);
+});
+
+test('receipt without observed HTTP evidence does not imply a confirmed request failure', () => {
+  const h = component();
+  for (const send of ['UNKNOWN', 'PREP_FAILED', 'ARMED']) {
+    const tree = h.render(() => h.exports.ReceiptStatus({ value: { ...value, send, locked: true,
+      reason: 'DELIVERY_REVIEW_REQUIRED', actions: { edit: false, stockRetry: false, submit: false, send: false } },
+      invalidate: () => true, refresh: async () => value, onSuccess() {} }));
+    assert.doesNotMatch(nodes(tree).find(n => n.type === 'IconButton').props['aria-label'], /INSW Failed/);
+    assert.equal(button(tree, 'SEZ Send').props.disabled, true);
+  }
+});

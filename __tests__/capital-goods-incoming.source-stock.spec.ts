@@ -159,6 +159,19 @@ for(const size of [1,100])test(`batched status ${size} current-page tuples uses 
  console.log(`OFFLINE_STATUS_QUERY_COUNT tuples=${size} queries=${queries}`);
 });
 
+for(const size of [1,100])test(`batched observed HTTP status ${size} preserves UNKNOWN and locks with one existing tracking read`,async()=>{
+ const {o,scope}=owned();let queries=0;const counted=(f:any)=>async(...args:any[])=>{queries++;return f(...args);};
+ const scopes=Array.from({length:size},(_,n)=>({...scope,id:n+1,reference:`FI-1370-261202-${String(n+1).padStart(3,'0')}`}));
+ const controls=scopes.map(s=>({...o.control,incoming_good_id:s.id,wms_id:s.reference,stock_state:'COMPLETE',lock_kind:'SEZ',send_state:'UNKNOWN',claim_id:'offline',tracking_log_id:BigInt(s.id)}));
+ const logs=scopes.map(s=>({id:BigInt(s.id),transaction_id:s.id,wms_id:s.reference,insw_status:'FAILED',metadata:{provenance:'LOCAL_CAPITAL_GOODS_IN_V2',...s,version:1,claim:'offline',capitalGoodsInOutcome:{http:s.id===1?400:null}}}));const headers=scopes.map(s=>({...o.header,id:s.id,wms_id:s.reference}));const items=scopes.map(s=>({...o.items[0],incoming_good_id:s.id}));
+ const tx:any={insw_tracking_log:{findMany:counted(()=>logs)},$queryRaw:counted((q:any)=>q.sql.includes('stock_daily_snapshot')?[]:q.sql.includes('SELECT c.*')?controls:scopes.map(s=>({id:s.id,date:s.date,conflict:false}))),
+  incoming_goods:{findMany:counted(()=>headers)},incoming_good_items:{findMany:counted(()=>items)},companies:{findUnique:counted(()=>({status:'ACTIVE',deleted_at:null,company_type:'SEZ'})),findMany:counted(()=>[{code:1380}])},
+  item_types:{findMany:counted(()=>[{item_type_code:'HIBE-M'}])},insw_uom_mapping:{findMany:counted(()=>[{wms_uom:'PCS'}])},stock_daily_snapshot:{findMany:counted(()=>[])}};
+ const result=await statusBatch({$transaction:async(f:any)=>f(tx)} as never,actor,scopes);assert.equal(result.receipts.length,size);assert.ok(result.receipts.every(r=>r.owned));assert.equal(queries,10);
+ for (const receipt of result.receipts) { assert.equal(receipt.send,'UNKNOWN'); assert.equal(receipt.reason,'DELIVERY_REVIEW_REQUIRED'); assert.equal(receipt.locked,true); assert.equal(receipt.actions.send,false); assert.equal(receipt.observedHttp,receipt.id===1?400:null); }
+ console.log(`OFFLINE_OBSERVED_HTTP_QUERY_COUNT tuples=${size} queries=${queries}`);
+});
+
 // Transaction doubles verify dispatch/rollback behavior, not PostgreSQL concurrency.
 test('manual omitted FI allocates inside transaction and returns the actual persisted reference', async () => {
   const h = createDB(); const { wms_id: _reference, ...input } = raw();

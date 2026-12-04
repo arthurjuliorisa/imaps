@@ -44,6 +44,14 @@ import { transmissionStatus, transmissionResult, transmissionError, recordedResu
 import type { AttemptHistoryEntry } from '@/lib/insw-queue/attempt-history';
 import { provenanceLabel, type OperationalState } from '@/lib/insw-queue/operational-state';
 
+// Frozen JSON strings remain unchanged in storage and transport.
+function normalizeInswRequestPayload(transactionType: string | undefined, payload: unknown): unknown {
+  if (transactionType !== 'capital_goods_in' || typeof payload !== 'string') return payload;
+  try {
+    const parsed: unknown = JSON.parse(payload);
+    return parsed !== null && typeof parsed === 'object' ? parsed : payload;
+  } catch { return payload; }
+}
 interface INSWLog {
   id: string;
   transaction_type: string;
@@ -719,6 +727,7 @@ export default function INSWLogsPage() {
     payloadType: 'request' | 'response',
     logId: string
   ) => {
+    if (payloadType === 'request') payload = normalizeInswRequestPayload(selectedLog?.transaction_type, payload);
     if (payload == null) return <Typography variant="body2" color="text.secondary">No recorded {payloadType} payload.</Typography>;
     if (isLargePayload(payload)) {
       const filename = `insw-${payloadType}-payload-${logId}.json`;
@@ -1208,7 +1217,7 @@ export default function INSWLogsPage() {
                           <IconButton
                             aria-label="Copy request payload"
                             size="small"
-                            onClick={() => handleCopy('payload', selectedLog.insw_request_payload)}
+                            onClick={() => handleCopy('payload', normalizeInswRequestPayload(selectedLog.transaction_type, selectedLog.insw_request_payload))}
                             sx={{ color: copiedKey === 'payload' ? 'success.main' : 'text.secondary' }}
                           >
                             {copiedKey === 'payload' ? <Check fontSize="small" /> : <ContentCopy fontSize="small" />}

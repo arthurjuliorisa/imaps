@@ -111,7 +111,9 @@ export async function statusBatch(db: PrismaClient, actor: Actor, scopes: Scope[
       if (c.tracking_log_id && (!log || log.transaction_id !== scope.id || log.wms_id !== scope.reference || (log.metadata as Prisma.JsonObject)?.claim !== c.claim_id || metadata?.date !== scope.date || metadata?.provenance !== 'LOCAL_CAPITAL_GOODS_IN_V2' || metadata?.company !== scope.company || metadata?.id !== scope.id || metadata?.reference !== scope.reference || metadata?.version !== c.version)) fail('TRACKING_LINKAGE_MISMATCH');
       const businessEligible = ownerSet.has(h.owner) && (actor.company === 1310 ? company?.company_type === 'BZ' : company?.company_type === 'SEZ')
         && group.every(i => typeSet.has(i.item_type) && mappingSet.has(i.uom.toUpperCase()) && [...(stockTypes.get(JSON.stringify([i.item_code, i.uom])) ?? [])].every(t => t === i.item_type));
-      return { owned: true as const, ...project({ control: c, header: h, items: group }, scope, actor, !!active, conflictMap.get(key) !== false, log?.insw_status, businessEligible) };
+      const outcome = metadata?.capitalGoodsInOutcome;
+      const http = outcome && typeof outcome === 'object' && !Array.isArray(outcome) ? outcome.http : null;
+      return { owned: true as const, observedHttp: typeof http === 'number' ? http : null, ...project({ control: c, header: h, items: group }, scope, actor, !!active, conflictMap.get(key) !== false, log?.insw_status, businessEligible) };
     });
     return { feature: { ...feature, create: feature.create && !!active }, receipts };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });

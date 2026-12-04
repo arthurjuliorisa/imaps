@@ -9,13 +9,17 @@ import { fail, type Actor, type Scope, type SendState } from './contracts';
 import { readOwned, sourceInput, validateMasters, type DB } from './repository';
 import { assertNoWmsHistory } from './namespace';
 export const sha256 = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex');
-export type Outcome = { state: 'SUCCESS' | 'REJECTED' | 'UNKNOWN'; code: string; http: number | null; bytes: number; observedAt: string };
+type ResponseEvidence = { state: 'COMPLETE' | 'EMPTY' | 'TOO_LARGE' | 'INCOMPLETE' | 'UNAVAILABLE'; format: 'JSON' | 'TEXT' | null; contentType: string | null; statusText?: string };
+export type Outcome = { state: 'SUCCESS' | 'REJECTED' | 'UNKNOWN'; code: string; http: number | null; bytes: number; observedAt: string;
+  response: Prisma.JsonValue; evidence: ResponseEvidence };
 export type Frozen = { body: string; hash: string; claim: string; tracking: string; sourceHash: string; mappingHash: string; destination: 'TEST' | 'REAL' };
 export async function boundedOutcome(response: Response, payload: unknown, signal: AbortSignal): Promise<Outcome> {
   let bytes = 0;
-  const unknown = (code: string): Outcome => ({ state: 'UNKNOWN', code, http: response.status, bytes, observedAt: new Date().toISOString() });
+  let providerResponse: Outcome['response'] = null;
+  const evidence: ResponseEvidence = { state: 'UNAVAILABLE', format: null, contentType: response.headers.get('content-type')?.slice(0, 256) || null, statusText: response.statusText.slice(0, 256) };
+  const unknown = (code: string): Outcome => ({ state: 'UNKNOWN', code, http: response.status, bytes, observedAt: new Date().toISOString(), response: providerResponse, evidence });
   const reader = response.body?.getReader();
-  if (!reader) return unknown('EMPTY_RESPONSE');
+  if (!reader) { evidence.state = 'EMPTY'; return unknown('EMPTY_RESPONSE'); }
   const chunks: Uint8Array[] = [];
   let abort: (() => void) | undefined;
   const cancelled = new Promise<never>((_resolve, reject) => {
@@ -28,12 +32,16 @@ export async function boundedOutcome(response: Response, payload: unknown, signa
       const chunk = await Promise.race([reader.read(), cancelled]);
       if (chunk.done) break;
       bytes += chunk.value.byteLength;
-      if (bytes > 64 * 1024) return unknown('RESPONSE_LIMIT');
+      // Do not persist a prefix as if it were a complete provider response.
+      if (bytes > 64 * 1024) { evidence.state = 'TOO_LARGE'; return unknown('RESPONSE_LIMIT'); }
       chunks.push(chunk.value);
     }
     const raw = Buffer.concat(chunks).toString('utf8');
     let parsed: unknown;
-    try { parsed = JSON.parse(raw); } catch { parsed = raw; }
+    try { parsed = JSON.parse(raw); providerResponse = parsed as Outcome['response']; evidence.format = 'JSON'; }
+    catch { parsed = raw; providerResponse = bytes ? { rawResponse: raw } : null; evidence.format = bytes ? 'TEXT' : null; }
+    evidence.state = bytes ? 'COMPLETE' : 'EMPTY';
+    if (!bytes) return unknown('EMPTY_RESPONSE');
     if (response.status >= 500 || response.status < 200 || response.status >= 300 && response.status < 400) return unknown('UNCONFIRMED_HTTP');
     const p = parsed as Record<string, unknown> | null;
     if (p && typeof p === 'object' && (p.success === false && p.status === true || p.status === true &&
@@ -41,8 +49,8 @@ export async function boundedOutcome(response: Response, payload: unknown, signa
     const classification = classifyResponse(response.status, parsed, payload);
     const state = classification.kind === 'KNOWN_REMOTE_SUCCESS' ? 'SUCCESS'
       : ['MISSING_ITEM_VALIDATION', 'AUTHORIZATION_FAILURE', 'RATE_LIMIT_REJECTION'].includes(classification.reasonCode) ? 'REJECTED' : 'UNKNOWN';
-    return { state, code: classification.reasonCode, http: response.status, bytes, observedAt: new Date().toISOString() };
-  } catch { return unknown(signal.aborted ? 'DEADLINE_OR_CANCELLATION' : 'RESPONSE_READ_FAILED'); }
+    return { state, code: classification.reasonCode, http: response.status, bytes, observedAt: new Date().toISOString(), response: providerResponse, evidence };
+  } catch { evidence.state = 'INCOMPLETE'; return unknown(signal.aborted ? 'DEADLINE_OR_CANCELLATION' : 'RESPONSE_READ_FAILED'); }
   finally {
     if (abort) signal.removeEventListener('abort', abort);
     await reader.cancel().catch(() => undefined);
@@ -72,7 +80,8 @@ export async function performSingleAttempt(steps: {
   try {
     const response = await steps.request(frozen.body, controller.signal);
     o = await boundedOutcome(response, JSON.parse(frozen.body), controller.signal);
-  } catch { o = { state: 'UNKNOWN', code: controller.signal.aborted ? 'DEADLINE_OR_CANCELLATION' : 'TRANSPORT_UNKNOWN', http: null, bytes: 0, observedAt: new Date().toISOString() }; }
+  } catch { o = { state: 'UNKNOWN', code: controller.signal.aborted ? 'DEADLINE_OR_CANCELLATION' : 'TRANSPORT_UNKNOWN', http: null, bytes: 0, observedAt: new Date().toISOString(),
+    response: null, evidence: { state: 'UNAVAILABLE', format: null, contentType: null } }; }
   finally { clearTimeout(timer); }
   try { await steps.outcome(frozen, o); return { state: o.state }; }
   catch {
@@ -82,6 +91,23 @@ export async function performSingleAttempt(steps: {
 }
 function metadata(scope: Scope, version: number, claim: string, destination: 'TEST' | 'REAL') {
   return { provenance: 'LOCAL_CAPITAL_GOODS_IN_V2', ...scope, version, claim, destination, preparedAt: new Date().toISOString() };
+}
+function outcomeData(o: Outcome, armedMetadata: Prisma.JsonObject) {
+  const { response, ...diagnostics } = o;
+  const message = response && typeof response === 'object' && !Array.isArray(response) && 'message' in response && typeof response.message === 'string'
+    ? response.message.trim().slice(0, 2000) : null;
+  // Tracking reports the observed attempt; control retains the conservative delivery classification.
+  const failed = o.state === 'REJECTED' || o.state === 'UNKNOWN' && o.http !== null && o.http >= 400 && o.http <= 599;
+  const http = o.http === null ? null : { httpStatus: o.http, httpStatusText: o.evidence.statusText ?? '', contentType: o.evidence.contentType };
+  const object = response !== null && typeof response === 'object' && !Array.isArray(response) ? response : null;
+  // Use the existing response fields. Wrap conflicting provider fields intact in data;
+  // observed HTTP values must neither overwrite evidence nor be replaced by provider JSON.
+  const conflict = object && http && Object.entries(http).some(([key, value]) => key in object && object[key] !== value);
+  const recorded = http ? { ...(object && !conflict ? object : { data: response }), ...http } : response;
+  return { insw_status: failed ? 'FAILED' : o.state,
+    insw_response: recorded === null ? Prisma.DbNull : recorded,
+    insw_error: o.state === 'SUCCESS' ? null : message || o.code,
+    metadata: { ...armedMetadata, capitalGoodsInOutcome: diagnostics }, sent_at: new Date(o.observedAt) };
 }
 function assertClaim(o: Awaited<ReturnType<typeof readOwned>>, version: number, claim: string, state: string, tracking: bigint) {
   const c = o.control;
@@ -95,6 +121,7 @@ export async function sendReceipt(db: PrismaClient, actor: Actor, scope: Scope, 
   const service = new INSWIntegrationService(config.apiKey, config.uniqueKey, config.useTestMode);
   const claim = randomUUID(); let tracking = BigInt(0); let initialHash = '';
   const common = metadata(scope, version, claim, destination);
+  let armedMetadata: Prisma.JsonObject = {};
   const txRun = <T>(f: (tx: DB) => Promise<T>) => db.$transaction(f, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   const checkConfig = () => {
     assertGate(actor.company, true);
@@ -160,7 +187,8 @@ export async function sendReceipt(db: PrismaClient, actor: Actor, scope: Scope, 
         || m.provenance !== 'LOCAL_CAPITAL_GOODS_IN_V2' || m.company !== scope.company || m.id !== scope.id || m.reference !== scope.reference || m.version !== version
         || m.claim !== claim || m.payloadHash !== f.hash || m.sourceHash !== f.sourceHash || m.mappingHash !== f.mappingHash || m.destination !== destination || m.date !== scope.date) fail('FROZEN_EVIDENCE_MISMATCH');
       const armedAt = new Date().toISOString();
-      await tx.insw_tracking_log.update({ where: { id: tracking }, data: { insw_status: 'ARMED', metadata: { ...(log.metadata as Prisma.JsonObject), armedAt, mayInvoke: true } } });
+      armedMetadata = { ...(log.metadata as Prisma.JsonObject), armedAt, mayInvoke: true };
+      await tx.insw_tracking_log.update({ where: { id: tracking }, data: { insw_status: 'ARMED', metadata: armedMetadata } });
       const count = await tx.$executeRaw`UPDATE capital_goods_incoming_controls SET send_state = 'ARMED', armed_at = now(), updated_at = now()
         WHERE claim_id = ${claim}::uuid AND tracking_log_id = ${tracking} AND send_state = 'FROZEN' AND version = ${version}`;
       if (count !== 1) fail('ARM_CONFLICT');
@@ -172,7 +200,7 @@ export async function sendReceipt(db: PrismaClient, actor: Actor, scope: Scope, 
     outcome: (f, o) => txRun(async tx => {
       const owned = await readOwned(tx, scope, true); assertClaim(owned, version, claim, 'ARMED', tracking);
       const log = await tx.insw_tracking_log.updateMany({ where: { id: tracking, transaction_type: 'capital_goods_in', company_code: scope.company, insw_status: 'ARMED', metadata: { path: ['claim'], equals: claim }, insw_request_payload: { equals: f.body } },
-        data: { insw_status: o.state, insw_response: o, insw_error: o.state === 'SUCCESS' ? null : o.code, sent_at: new Date(o.observedAt) } });
+        data: outcomeData(o, armedMetadata) });
       if (log.count !== 1) fail('OUTCOME_CONFLICT');
       const count = await tx.$executeRaw`UPDATE capital_goods_incoming_controls SET send_state = ${o.state}, outcome_code = ${o.code}, outcome_at = now(), updated_at = now()
         WHERE claim_id = ${f.claim}::uuid AND tracking_log_id = ${tracking} AND send_state = 'ARMED' AND version = ${version}`;
@@ -189,7 +217,7 @@ export async function sendReceipt(db: PrismaClient, actor: Actor, scope: Scope, 
     repairSuccess: async (f, o) => {
       // Separate best-effort evidence write: never another POST or claim takeover.
       await db.insw_tracking_log.updateMany({ where: { id: tracking, company_code: scope.company, transaction_type: 'capital_goods_in', transaction_id: scope.id, wms_id: scope.reference, insw_status: 'ARMED', metadata: { path: ['claim'], equals: claim }, insw_request_payload: { equals: f.body } },
-        data: { insw_status: 'SUCCESS', insw_response: o, sent_at: new Date(o.observedAt), insw_error: 'CONTROL_BOOKKEEPING_REVIEW_REQUIRED' } });
+        data: { ...outcomeData(o, armedMetadata), insw_error: 'CONTROL_BOOKKEEPING_REVIEW_REQUIRED' } });
     },
   });
 }

@@ -64,7 +64,9 @@ export function ReceiptStatus({ value, stale = false, invalidate, refresh, onSuc
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   useEffect(() => { setConfirm(null); }, [value?.company, value?.id, value?.date, value?.reference, value?.version]);
   if (!value) return null;
-  const label = `Local IN receipt status: Stock ${value.stock} · ${value.locked ? 'Locked' : 'Open'} · INSW ${value.send}`;
+  const insw = value.send === 'REJECTED' || value.send === 'UNKNOWN' && typeof value.observedHttp === 'number' && value.observedHttp >= 400 && value.observedHttp <= 599
+    ? 'Failed' : value.send;
+  const label = `Local IN receipt status: Stock ${value.stock} · ${value.locked ? 'Locked' : 'Open'} · INSW ${insw} · Delivery ${value.send}`;
   const color = value.stock === 'FAILED' || ['REJECTED', 'PREP_FAILED'].includes(value.send) ? 'error'
     : value.reason || value.stock === 'PENDING' || ['CLAIMED', 'FROZEN', 'ARMED', 'UNKNOWN', 'REPAIR_NEEDED'].includes(value.send) ? 'warning'
     : value.send === 'SUCCESS' || value.locked ? 'success' : 'primary';
@@ -107,7 +109,7 @@ export function ReceiptStatus({ value, stale = false, invalidate, refresh, onSuc
         {busy && <Alert severity="info" icon={<CircularProgress size={18} />}>Processing…</Alert>}
         {feedback && <Alert severity="success">{feedback}</Alert>}
         {(refreshing || stale) && <Alert severity="warning">{refreshing ? 'Refreshing receipt status…' : 'Displayed status is stale. Refresh before another action.'}</Alert>}
-        <Typography>Saved v{value.version} · Stock {value.stock} · {value.locked ? 'Locked' : 'Open'} · INSW {value.send}</Typography>
+        <Typography>Saved v{value.version} · Stock {value.stock} · {value.locked ? 'Locked' : 'Open'} · INSW {insw} · Delivery {value.send}</Typography>
         {value.reason && <Alert severity="warning">{errorMessage(value.reason === 'STOCK_CALCULATION_FAILED' ? 'stock-retry' : 'status', value.reason)}</Alert>}{error && <Alert severity="error">{error}</Alert>}
         <ReceiptDetails receipt={value.receipt} />
         {confirm && <Alert severity="warning">{confirm === 'send' ? 'Send once to INSW and permanently lock this version? Uncertain delivery requires provider review; there is no retry or resend.' : 'Submit and permanently lock this BZ receipt? Stock recovery remains available.'}</Alert>}
