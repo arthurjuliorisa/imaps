@@ -14,6 +14,7 @@ import { enqueueInTransaction, claimJob } from '../lib/insw-queue/queue.reposito
 import { wmsLogResendEligibility } from '../lib/insw-queue/wms-coordination';
 import { admitNext } from '../lib/insw-worker/operational.repository';
 import { Prisma } from '@prisma/client';
+import { hasValidRegenerationOrigin } from '../lib/security/regeneration-origin';
 
 const connect = net.Socket.prototype.connect, fetch = globalThis.fetch;
 test.beforeAll(() => {
@@ -156,15 +157,23 @@ test('Generic enqueue and ordinary resend fenced without mutation', async () => 
   expect(eligible.size).toBe(0); expect(query).toContain('r.queue_id = p.id'); expect(h.writes).toHaveLength(0);
 });
 
-function route(auth: any, command = resolveQueue) {
+function route(auth: any, command = resolveQueue,
+  env: Record<string, string | undefined> = { NEXTAUTH_URL: 'http://localhost' }, db: unknown = {}) {
   const exports: any = {};
+  const security: any = {};
+  // Exercise the actual configuration parser without loading .env or mutating
+  // the runner's environment. No production services enter this route harness.
+  vm.runInNewContext(ts.transpileModule(readFileSync('lib/security/request-origin.ts', 'utf8'),
+    { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText,
+  { exports: security, URL, process: { env } });
   vm.runInNewContext(ts.transpileModule(readFileSync('app/api/insw/queues/[id]/resolve/route.ts', 'utf8'),
     { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText,
-  { exports, URL, require: (name: string) => {
+  { exports, URL, process: { env }, require: (name: string) => {
     if (name === 'next/server') return { NextResponse };
     if (name.endsWith('api-auth')) return { checkAuth: async () => auth };
     if (name.endsWith('admin-resolution')) return { resolveQueue: command, ResolutionError };
-    if (name.endsWith('prisma')) return { prisma: {} };
+    if (name.endsWith('prisma')) return { prisma: db };
+    if (name.endsWith('request-origin')) return security;
     throw new Error(name);
   } });
   return exports.POST;
@@ -187,6 +196,126 @@ test('HTTP auth, origin, malformed JSON and successful command wiring', async ()
   expect((await send('{')).status).toBe(400);
   expect((await send('{"notes":"checked"}')).status).toBe(200); expect(calls).toBe(1);
 });
+
+const publicOrigin = 'https://public.example:8443';
+const internalUrl = `http://localhost:3000/api/insw/queues/${id}/resolve`;
+const originEnv = { NODE_ENV: 'production', NEXTAUTH_URL: 'http://localhost:3000', ALLOWED_ORIGINS: publicOrigin };
+function proxyResolve(origin: string | null = publicOrigin, extra: Record<string, string> = {}) {
+  return new Request(internalUrl, { method: 'POST', headers: {
+    ...(origin === null ? {} : { origin }), host: 'public.example:8443',
+    'x-forwarded-host': 'public.example:8443', 'x-forwarded-proto': 'https',
+    'content-type': 'application/json', ...extra,
+  }, body: JSON.stringify({ notes: '  Synthetic administrative reconciliation  ' }) });
+}
+for (const [name, env] of [
+  ['explicit ALLOWED_ORIGINS', originEnv],
+  ['NEXTAUTH_URL application URL', { NODE_ENV: 'production', NEXTAUTH_URL: `${publicOrigin}/app` }],
+  ['normalized configured URL and CSV', { ...originEnv, ALLOWED_ORIGINS: ` https://other.example, HTTPS://PUBLIC.EXAMPLE:8443/ ` }],
+] as const) test(`HTTP Resolve accepts ${name} behind internal localhost routing`, async () => {
+  const h = harness({ status: 'HELD' });
+  const post = route({ authenticated: true, session: { user: principal } }, resolveQueue, env, h.db);
+  const response = await post(proxyResolve(), { params: Promise.resolve({ id }) });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ success: true, status: 'resolved', queue_id: id });
+  // The only mutation is the administrative overlay for this exact cycle.
+  // No queue/attempt/provider-outcome update or new cycle API exists in this mock.
+  expect(h.writes).toHaveLength(1);
+  expect(h.writes[0].text).toContain('INSERT INTO insw_admin_resolution');
+  expect(h.writes[0].values).toEqual([id, principal.id, 'Synthetic administrative reconciliation']);
+  expect(h.writes[0].text).not.toMatch(/UPDATE|insw_queue_cycle|insw_queue_attempt|insw_tracking_log/);
+});
+for (const [name, origin, extra] of [
+  ['untrusted', 'https://evil.example:8443', {}],
+  ['lookalike host', 'https://public.example.evil:8443', {}],
+  ['wrong scheme', 'http://public.example:8443', {}],
+  ['wrong port', 'https://public.example', {}],
+  ['missing', null, {}], ['opaque', 'null', {}], ['malformed', 'not-an-origin', {}],
+  ['path', `${publicOrigin}/`, {}], ['userinfo', 'https://user@public.example:8443', {}],
+  ['multiple origins', `${publicOrigin}, https://evil.example`, {}],
+  ['cross-site metadata', publicOrigin, { 'sec-fetch-site': 'cross-site' }],
+  ['spoofed proxy authority', 'https://evil.example', { host: 'evil.example', 'x-forwarded-host': 'evil.example', 'x-forwarded-proto': 'https' }],
+] as const) test(`HTTP Resolve rejects ${name} before any database work`, async () => {
+  const h = harness();
+  const post = route({ authenticated: true, session: { user: principal } }, resolveQueue, originEnv, h.db);
+  const response = await post(proxyResolve(origin, extra), { params: Promise.resolve({ id }) });
+  expect(response.status).toBe(403);
+  expect(await response.json()).toEqual({ success: false, message: 'INVALID_ORIGIN' });
+  expect(h.queries).toHaveLength(0); expect(h.writes).toHaveLength(0);
+});
+for (const env of [
+  { NODE_ENV: 'production', NEXTAUTH_URL: 'http://localhost:3000' },
+  { NODE_ENV: 'production', NEXTAUTH_URL: 'malformed', ALLOWED_ORIGINS: 'malformed' },
+  { NODE_ENV: 'production', ALLOWED_ORIGINS: '*' },
+]) test(`HTTP Resolve requires explicit trust: ${JSON.stringify(env)}`, async () => {
+  const h = harness();
+  const post = route({ authenticated: true, session: { user: principal } }, resolveQueue, env, h.db);
+  expect((await post(proxyResolve(), { params: Promise.resolve({ id }) })).status).toBe(403);
+  expect(h.queries).toHaveLength(0); expect(h.writes).toHaveLength(0);
+});
+test('HTTP Resolve configured trust is independent of Host and forwarded headers', async () => {
+  const req = proxyResolve();
+  for (const field of ['host', 'x-forwarded-host', 'x-forwarded-proto']) req.headers.delete(field);
+  const h = harness();
+  const post = route({ authenticated: true, session: { user: principal } }, resolveQueue, originEnv, h.db);
+  expect((await post(req, { params: Promise.resolve({ id }) })).status).toBe(200);
+  expect(h.writes).toHaveLength(1);
+});
+
+// These fixtures compare application guards, not a verified Nginx boundary.
+// A fully forged authority demonstrates why Regenerate cannot authorize Resolve
+// without independent ingress/network evidence. No Regenerate command is run.
+for (const origin of ['http://192.0.2.10', 'https://prd.example', 'https://prd.example:8443', 'https://evil.example']) {
+  test(`HTTP Resolve does not inherit unverified proxy trust: ${origin}`, async () => {
+    const authority = new URL(origin);
+    const request = proxyResolve(origin, { host: authority.host,
+      'x-forwarded-host': authority.host, 'x-forwarded-proto': authority.protocol.slice(0, -1) });
+    expect(hasValidRegenerationOrigin(request)).toBe(true);
+    const h = harness();
+    const post = route({ authenticated: true, session: { user: principal } }, resolveQueue,
+      { NODE_ENV: 'production', NEXTAUTH_URL: 'http://localhost:3000' }, h.db);
+    const response = await post(request, { params: Promise.resolve({ id }) });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ success: false, message: 'INVALID_ORIGIN' });
+    expect(h.queries).toHaveLength(0); expect(h.writes).toHaveLength(0);
+  });
+}
+for (const headers of [
+  { host: 'evil.example', 'x-forwarded-host': 'evil.example', 'x-forwarded-proto': 'https' },
+  { host: 'public.example:8443', 'x-forwarded-host': 'evil.example', 'x-forwarded-proto': 'https' },
+  { host: 'evil.example, public.example:8443', 'x-forwarded-host': 'evil.example', 'x-forwarded-proto': 'https' },
+  { host: 'evil.example', 'x-forwarded-host': 'evil.example, evil.example', 'x-forwarded-proto': 'https' },
+  { host: 'evil.example', 'x-forwarded-host': 'evil.example', 'x-forwarded-proto': 'https, http' },
+]) test(`HTTP Resolve rejects unconfigured direct-upstream authority ${JSON.stringify(headers)}`, async () => {
+  const h = harness();
+  const post = route({ authenticated: true, session: { user: principal } }, resolveQueue, originEnv, h.db);
+  const response = await post(proxyResolve('https://evil.example', headers), { params: Promise.resolve({ id }) });
+  expect(response.status).toBe(403);
+  expect(h.queries).toHaveLength(0); expect(h.writes).toHaveLength(0);
+});
+test('HTTP Resolve localhost:3000 remains accepted with unchanged local configuration', async () => {
+  const h = harness({ status: 'HELD' });
+  const post = route({ authenticated: true, session: { user: principal } }, resolveQueue,
+    { NODE_ENV: 'development', NEXTAUTH_URL: 'http://localhost:3000' }, h.db);
+  expect((await post(proxyResolve('http://localhost:3000', { host: 'localhost:3000' }),
+    { params: Promise.resolve({ id }) })).status).toBe(200);
+  expect(h.writes).toHaveLength(1);
+  expect(h.writes[0].text).toContain('INSERT INTO insw_admin_resolution');
+});
+for (const scenario of ['unauthenticated', 'non-admin', 'wrong-company'] as const) {
+  test(`HTTP Resolve valid origin cannot bypass ${scenario}`, async () => {
+    const h = harness();
+    const auth = scenario === 'unauthenticated'
+      ? { authenticated: false, response: NextResponse.json({}, { status: 401 }) }
+      : { authenticated: true, session: { user: { ...principal,
+        role: scenario === 'non-admin' ? 'USER' : 'ADMIN',
+        companyCode: scenario === 'wrong-company' ? '1380' : '1370' } } };
+    const response = await route(auth, resolveQueue, originEnv, h.db)(proxyResolve(),
+      { params: Promise.resolve({ id }) });
+    expect(response.status).toBe(scenario === 'unauthenticated' ? 401 : scenario === 'wrong-company' ? 404 : 403);
+    expect(h.writes).toHaveLength(0);
+    if (scenario !== 'wrong-company') expect(h.queries).toHaveLength(0);
+  });
+}
 
 
 test('Both claim paths exclude resolved identities before claim or attempt writes', async () => {
