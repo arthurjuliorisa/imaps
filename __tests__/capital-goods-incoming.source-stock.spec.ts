@@ -1,9 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+import ts from 'typescript';
 import { Prisma } from '@prisma/client';
 import { validateReceipt, decimal, editableInput, realDate } from '../lib/capital-goods-incoming/validation';
 import { saveManualReceipt, saveReceipts, assertEdit, equalReceipt, submitReceipt, editReceipt } from '../lib/capital-goods-incoming/lifecycle';
-import { stockKeys, recoverStock } from '../lib/capital-goods-incoming/stock';
+import { stockKeys, recoverStock, processSavedStock, stockContinuationDeadline } from '../lib/capital-goods-incoming/stock';
 import { validateMasters, readOwned, sourceInput, headerData, type Owned } from '../lib/capital-goods-incoming/repository';
 import { project, statusBatch } from '../lib/capital-goods-incoming/status';
 import type { Actor } from '../lib/capital-goods-incoming/contracts';
@@ -298,4 +301,162 @@ test('batched resend master checks isolate invalid receipts with the same four l
   const invalid=new Set<number>();await validateMasters(h.tx as never,1370,[validateReceipt(raw(),1370),bad],invalid);
   assert.deepEqual([...invalid],[1]);
   await assert.rejects(validateMasters(h.tx as never,1370,[bad]),/INACTIVE_TYPE_OR_UOM/);
+});
+
+test('manual Save attempts stock only after commit and preserves committed response on stock failure', async () => {
+  const { o, scope } = owned();
+  const events: string[] = [];
+  let saveFails = false;
+  let calculationFails = false;
+  const tx = {
+    $queryRaw: async (query: Prisma.Sql | TemplateStringsArray, ...values: unknown[]) => {
+      const sql = 'sql' in query ? query.sql : query.join('');
+      if (sql.includes('FROM capital_goods_incoming_controls')) {
+        assert.deepEqual((query as Prisma.Sql).values, [scope.company, scope.id, scope.date]);
+        return [o.control];
+      }
+      if (sql.includes('upsert_item_stock_snapshot')) {
+        events.push('calculate');
+        assert.equal(values.at(-1), scope.date);
+        if (calculationFails) throw Error('offline calculation failure');
+      }
+      return [];
+    },
+    $executeRaw: async () => {
+      o.control.stock_state = 'COMPLETE';
+      o.control.remaining_keys = [];
+      return 1;
+    },
+    incoming_goods: { findMany: async () => [o.header] },
+    incoming_good_items: { findMany: async () => o.items },
+  };
+  const db = {
+    $transaction: async (work: (db: typeof tx) => unknown) => {
+      assert.equal(events[0], 'commit');
+      return work(tx);
+    },
+    $executeRaw: async () => { o.control.stock_state = 'FAILED'; },
+    capital_goods_incoming_controls: { findFirst: async ({ where }: any) => {
+      assert.equal(where.version, 1);
+      assert.equal(where.incoming_date.toISOString().slice(0, 10), scope.date);
+      return o.control;
+    } },
+  };
+  const imports: Record<string, unknown> = {
+    '@/lib/prisma': { prisma: db },
+    '@/lib/capital-goods-incoming/auth': {
+      authorize: async (_request: Request, action: string) => { assert.equal(action, 'create'); return { ...actor, grants: { ...actor.grants, canEdit: false } }; },
+      errorResponse: () => Response.json({ success: false }, { status: 409 }),
+    },
+    '@/lib/capital-goods-incoming/lifecycle': { saveManualReceipt: async () => {
+      if (saveFails) throw Error('offline Save conflict');
+      events.push('commit');
+      return [scope];
+    } },
+    '@/lib/capital-goods-incoming/stock': { processSavedStock, stockContinuationDeadline },
+  };
+  const route = { POST: (_request: Request): Promise<Response> => { throw Error('Route did not load'); } };
+  vm.runInNewContext(ts.transpileModule(readFileSync('app/api/customs/capital-goods-incoming/route.ts', 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS },
+  }).outputText, { exports: route, Response, require: (id: string) => { assert.ok(id in imports, id); return imports[id]; } });
+  const save = () => route.POST(new Request('https://offline.invalid', { method: 'POST', body: '{}' }));
+  const remaining = o.control.remaining_keys;
+  let response = await save();
+  assert.equal(response.status, 201);
+  assert.deepEqual((await response.json()).receipts[0], { ...scope, version: 1, stock: { state: 'COMPLETE', remaining: 0 } });
+  assert.deepEqual(events, ['commit', 'calculate']);
+  assert.deepEqual(await processSavedStock(db as never, scope, 1), { state: 'COMPLETE', remaining: 0 });
+  assert.deepEqual(events, ['commit', 'calculate']);
+
+  events.length = 0;
+  o.control.remaining_keys = remaining;
+  o.control.stock_state = 'PENDING';
+  calculationFails = true;
+  response = await save();
+  assert.equal(response.status, 201);
+  const failed = (await response.json()).receipts[0].stock;
+  assert.equal(failed.state, 'FAILED');
+  assert.equal(failed.remaining, 1);
+  assert.match(failed.diagnostic, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(events, ['commit', 'calculate']);
+
+  events.length = 0;
+  saveFails = true;
+  assert.equal((await save()).status, 409);
+  assert.deepEqual(events, []);
+});
+
+test('201 supported keys finish in three transactions; a failed later batch preserves the earlier checkpoint', async () => {
+  const original = owned();
+  const v = validateReceipt(raw(201), 1370);
+  const { o, scope } = original;
+  o.items = v.items.map((item, index) => ({
+    ...o.items[0], ...item, id: index + 1, qty: new Prisma.Decimal(item.qty), amount: new Prisma.Decimal(item.amount),
+  })) as typeof o.items;
+  const keys = stockKeys(scope.company, v, 1);
+  const batches: string[][] = [];
+  let failSecond = false;
+  let failIndex = 0;
+  const tx = {
+    $queryRaw: async (query: Prisma.Sql | TemplateStringsArray, ...args: unknown[]) => {
+      const sql = 'sql' in query ? query.sql : query.join('');
+      if (sql.includes('FROM capital_goods_incoming_controls')) return [o.control];
+      if (sql.includes('upsert_item_stock_snapshot')) {
+        if (failSecond && batches.length === failIndex) throw Error('offline batch failure');
+        batches.at(-1)!.push(String(args[2]));
+      }
+      return [];
+    },
+    $executeRaw: async (_query: TemplateStringsArray, rawKeys: string, state: typeof o.control.stock_state) => {
+      o.control.remaining_keys = JSON.parse(rawKeys);
+      o.control.stock_state = state;
+      return 1;
+    },
+    incoming_goods: { findMany: async () => [o.header] },
+    incoming_good_items: { findMany: async () => o.items },
+  };
+  const db = {
+    $transaction: async (work: (tx: any) => unknown) => { batches.push([]); return work(tx); },
+    $executeRaw: async () => { o.control.stock_state = 'FAILED'; },
+    capital_goods_incoming_controls: { findFirst: async () => o.control },
+  } as never;
+  const createOnly = { ...actor, grants: { ...actor.grants, canEdit: false } };
+  const mocks: Record<string, unknown> = {
+    '@/lib/prisma': { prisma: db },
+    '@/lib/capital-goods-incoming/auth': {
+      authorize: async (_request: Request, action: string) => { assert.equal(action, 'create'); return createOnly; },
+      errorResponse: (error: unknown) => { throw error; },
+    },
+    '@/lib/capital-goods-incoming/lifecycle': { saveManualReceipt: async (_client: unknown, user: Actor) => {
+      assert.equal(user.grants.canEdit, false);
+      o.control.remaining_keys = keys;
+      return [scope];
+    } },
+    '@/lib/capital-goods-incoming/stock': { processSavedStock, stockContinuationDeadline },
+  };
+  const route = { POST: (_request: Request): Promise<Response> => { throw Error('Route did not load'); } };
+  vm.runInNewContext(ts.transpileModule(readFileSync('app/api/customs/capital-goods-incoming/route.ts', 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS },
+  }).outputText, { exports: route, Response, require: (id: string) => mocks[id] });
+  const response = await route.POST(new Request('https://offline.invalid', { method: 'POST', body: '{}' }));
+  assert.equal(response.status, 201);
+  assert.deepEqual((await response.json()).receipts, [{ ...scope, version: 1, stock: { state: 'COMPLETE', remaining: 0 } }]);
+  assert.deepEqual(batches.map(b => b.length), [100, 100, 1]);
+  assert.equal(new Set(batches.flat()).size, 201);
+
+  o.control.remaining_keys = keys;
+  o.control.stock_state = 'PENDING';
+  failSecond = true;
+  failIndex = 5;
+  const failed = await processSavedStock(db, scope, 1);
+  assert.equal(failed.state, 'FAILED');
+  assert.equal(failed.remaining, 101);
+  assert.equal(batches.length, 5);
+  await assert.rejects(recoverStock(db, scope, 1, 101), /STOCK_PROGRESS_CHANGED/);
+  assert.equal(o.control.remaining_keys.length, 101);
+  failSecond = false;
+  assert.deepEqual(await recoverStock(db, scope, 1), { state: 'PENDING', remaining: 1 });
+  await assert.rejects(recoverStock(db, scope, 1, 101), /STOCK_PROGRESS_CHANGED/);
+  assert.deepEqual(await recoverStock(db, scope, 1, 1), { state: 'COMPLETE', remaining: 0 });
+  assert.equal(new Set([batches[3], ...batches.slice(6)].flat()).size, 201);
 });

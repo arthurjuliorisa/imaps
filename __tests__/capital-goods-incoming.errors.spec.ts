@@ -89,7 +89,7 @@ test('Confirm handler sends once, refreshes after ambiguous response, and disabl
   let refreshes = 0; const value = { id: 1, date: '2026-12-02', reference: raw.wms_id, version: 1, stock: 'PENDING', locked: false, send: 'NONE', actions: { submit: true }, receipt: raw };
   const render = () => { cursor = 0; return mod.exports.ReceiptStatus({ value, invalidate: () => true, refresh: async () => { refreshes++; return value; }, onSuccess: () => { throw Error('Status actions must not reload list'); } }); };
   const buttons = (node: any): any[] => !node || typeof node !== 'object' ? [] : Array.isArray(node) ? node.flatMap(buttons) : [...(node.type === 'Button' ? [node] : []), ...buttons(node.props?.children)];
-  buttons(render()).find(b => b.props.children === 'BZ Submit').props.onClick();
+  buttons(render()).find(b => b.props.children === 'Submit').props.onClick();
   const confirm = buttons(render()).find(b => Array.isArray(b.props.children) && b.props.children[0] === 'Confirm ');
   const oldFetch = global.fetch; let calls = 0; let resolve!: (response: Response) => void;
   global.fetch = (() => { calls++; return new Promise<Response>(r => { resolve = r; }); }) as typeof fetch;
@@ -97,7 +97,7 @@ test('Confirm handler sends once, refreshes after ambiguous response, and disabl
     const first = confirm.props.onClick(); await confirm.props.onClick(); assert.equal(calls, 1);
     resolve(Response.json({ code: 'REVIEW_REQUIRED' }, { status: 500 })); await first;
     assert.equal(refreshes, 1);
-    const submit = buttons(render()).find(b => b.props.children === 'BZ Submit'); assert.equal(submit.props.disabled, true);
+    const submit = buttons(render()).find(b => b.props.children === 'Submit'); assert.equal(submit.props.disabled, true);
     assert.equal(calls, 1);
   } finally { global.fetch = oldFetch; }
 });

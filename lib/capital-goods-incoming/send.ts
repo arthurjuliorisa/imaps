@@ -124,7 +124,20 @@ export async function capitalGoodsResendEvidence(db: DB, company: number, ids: b
   if (!ids.length || ids.length > 100 || !gates(company).send) return eligible;
   let config: ReturnType<typeof resolveInswCompanyConfig>;
   try { config = resolveInswCompanyConfig(company); } catch { return eligible; }
-  const logs = await db.insw_tracking_log.findMany({ where: { id: { in: ids }, company_code: company, transaction_type: 'capital_goods_in' } });
+  const history = await db.insw_tracking_log.findMany({ where: { id: { in: ids }, company_code: company, transaction_type: 'capital_goods_in' } });
+  // Reject failed rows without local direct delivery evidence before loading
+  // source items, mappings, or company history. The full proof remains below.
+  const logs = history.filter(log => {
+    const metadata = log.metadata as Prisma.JsonObject | null;
+    const outcome = metadata?.capitalGoodsInOutcome as Prisma.JsonObject | undefined;
+    const evidence = outcome?.evidence as Prisma.JsonObject | undefined;
+    return log.transaction_id !== null && log.queue_attempt_id === null && log.retry_count === 0 &&
+      log.insw_activity_code === '30' && ['FAILED', 'UNKNOWN', 'REJECTED'].includes(log.insw_status) &&
+      log.sent_at !== null && typeof log.insw_request_payload === 'string' &&
+      metadata?.provenance === 'LOCAL_CAPITAL_GOODS_IN_V2' && metadata.company === company &&
+      metadata.id === log.transaction_id && metadata.reference === log.wms_id &&
+      evidence?.state === 'COMPLETE';
+  });
   if (!logs.length) return eligible;
   const [controls, headers, items, mappings, owner] = await Promise.all([
     db.capital_goods_incoming_controls.findMany({ where: { company_code: company, incoming_good_id: { in: logs.flatMap(l => l.transaction_id === null ? [] : [l.transaction_id]) } } }),
@@ -134,39 +147,6 @@ export async function capitalGoodsResendEvidence(db: DB, company: number, ids: b
     db.companies.findUnique({ where: { code: company } }),
   ]);
   if (!owner || owner.status !== 'ACTIVE' || owner.deleted_at || owner.company_type !== 'SEZ') return eligible;
-  // Normalize each company history once per batch, rather than rescanning
-  // payloads for every row on the Logs page. Admission repeats this under lock.
-  const safe = await db.$queryRaw<{ id: bigint }[]>(Prisma.sql`
-    WITH p AS MATERIALIZED (SELECT * FROM insw_tracking_log WHERE company_code = ${company} AND id = ANY(${ids}::bigint[])),
-    w AS MATERIALIZED (SELECT action, wms_id, wms_request_payload->>'wms_id' AS payload_id,
-      ${sqlFold(Prisma.sql`wms_id`)} AS ref, ${sqlFold(Prisma.sql`wms_request_payload->>'wms_id'`)} AS payload_ref
-      FROM wms_transmission_logs WHERE company_code = ${company} OR company_code IS NULL OR wms_request_payload->>'company_code' = ${String(company)}),
-    q AS MATERIALIZED (SELECT wms_reference, ${sqlFold(Prisma.sql`wms_reference`)} AS ref,
-      ARRAY(SELECT ${sqlFold(Prisma.sql`value #>> '{}'`)} FROM jsonb_path_query(frozen_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan') v(value)) AS refs
-      FROM insw_queue_cycle WHERE company_code = ${company} AND operation = 'INCOMING'),
-    t AS MATERIALIZED (SELECT id, transaction_type, transaction_id, wms_id, queue_attempt_id, insw_status, sent_at, metadata, insw_request_payload,
-      ${sqlFold(Prisma.sql`wms_id`)} AS ref, ${sqlFold(Prisma.sql`metadata->>'reference'`)} AS metadata_ref,
-      ARRAY(SELECT ${sqlFold(Prisma.sql`value #>> '{}'`)} FROM jsonb_path_query(insw_request_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan') v(value)) AS refs
-      FROM insw_tracking_log WHERE company_code = ${company})
-    SELECT p.id FROM p WHERE
-      NOT EXISTS (SELECT 1 FROM w WHERE w.ref = ${sqlFold(Prisma.sql`p.wms_id`)} OR w.payload_ref = ${sqlFold(Prisma.sql`p.wms_id`)}
-        OR w.action LIKE 'WMS_PROCESS_INCOMING_GOODS%' AND w.wms_id IS NULL AND w.payload_id IS NULL)
-      AND NOT EXISTS (SELECT 1 FROM q WHERE q.wms_reference IS NULL OR q.ref = ${sqlFold(Prisma.sql`p.wms_id`)} OR ${sqlFold(Prisma.sql`p.wms_id`)} = ANY(q.refs))
-      AND NOT EXISTS (SELECT 1 FROM t WHERE t.id <> p.id AND (${currentTracking ?? null}::bigint IS NULL OR t.id <> ${currentTracking ?? null})
-        AND (t.transaction_type IN ('incoming','capital_goods_in') AND (t.transaction_id = p.transaction_id OR t.wms_id IS NULL OR t.wms_id = '')
-          OR t.ref = ${sqlFold(Prisma.sql`p.wms_id`)} OR t.metadata_ref = ${sqlFold(Prisma.sql`p.wms_id`)} OR ${sqlFold(Prisma.sql`p.wms_id`)} = ANY(t.refs))
-        AND NOT ((t.id < p.id AND t.transaction_type = 'capital_goods_in' AND t.transaction_id = p.transaction_id AND t.wms_id = p.wms_id
-          AND t.queue_attempt_id IS NULL AND t.insw_status IN ('FAILED','REJECTED','UNKNOWN') AND t.sent_at IS NOT NULL
-          AND t.metadata->>'provenance' = 'LOCAL_CAPITAL_GOODS_IN_V2'
-          AND t.metadata->>'company' = p.metadata->>'company' AND t.metadata->>'id' = p.metadata->>'id' AND t.metadata->>'reference' = p.metadata->>'reference'
-          AND t.metadata->>'date' = p.metadata->>'date' AND t.metadata->>'version' = p.metadata->>'version'
-          AND t.metadata->>'sourceHash' = p.metadata->>'sourceHash' AND t.metadata->>'mappingHash' = p.metadata->>'mappingHash'
-          AND t.metadata->>'destination' = p.metadata->>'destination' AND t.metadata->>'endpoint' = p.metadata->>'endpoint'
-          AND t.metadata->>'destinationBinding' = p.metadata->>'destinationBinding'
-          AND t.metadata#>>'{capitalGoodsInOutcome,evidence,state}' = 'COMPLETE'
-          AND t.metadata#>>'{capitalGoodsInOutcome,state}' IN ('UNKNOWN','REJECTED')
-          AND t.insw_request_payload = p.insw_request_payload) IS TRUE))`);
-  const safeIds = new Set(safe.map(l => String(l.id)));
   const controlMap = new Map(controls.map(c => [`${c.incoming_good_id}/${c.incoming_date.toISOString().slice(0,10)}`, c]));
   const headerMap = new Map(headers.map(h => [`${h.id}/${h.incoming_date.toISOString().slice(0,10)}`, h]));
   const itemMap = new Map<string, typeof items>();
@@ -185,7 +165,7 @@ export async function capitalGoodsResendEvidence(db: DB, company: number, ids: b
       const m = log.metadata as Prisma.JsonObject; const outcome = m?.capitalGoodsInOutcome as Prisma.JsonObject;
       const evidence = outcome?.evidence as Prisma.JsonObject;
       const key = `${log.transaction_id}/${m?.date}`; const c = controlMap.get(key); const h = headerMap.get(key); const group = itemMap.get(key);
-      if (log.transaction_id === null || log.insw_activity_code !== '30' || !safeIds.has(String(log.id)) || !c || !h || !group?.length || c.tracking_log_id !== (currentTracking ?? log.id)
+      if (log.transaction_id === null || log.insw_activity_code !== '30' || !c || !h || !group?.length || c.tracking_log_id !== (currentTracking ?? log.id)
         || c.lock_kind !== 'SEZ' || c.locked_version !== c.version || c.stock_version !== c.version || c.stock_state !== 'COMPLETE'
         || (!currentTracking && (!['REJECTED','UNKNOWN'].includes(c.send_state) || c.outcome_code !== outcome?.code || c.send_state !== outcome?.state || c.claim_id !== m.claim))
         || (currentTracking && !['CLAIMED','FROZEN'].includes(c.send_state))
@@ -221,6 +201,57 @@ export async function capitalGoodsResendEvidence(db: DB, company: number, ids: b
         body: log.insw_request_payload, hash: String(m.payloadHash), sourceHash: String(m.sourceHash), mappingHash });
     } catch { /* Corrupt/missing historical evidence never authorizes a successor. */ }
   }
+  if (!eligible.size) return eligible;
+  const candidates = [...eligible.keys()].map(id => BigInt(id));
+  // Materialize each candidate's folded reference too: folding p.wms_id in the
+  // anti-joins repeats it for every company-history row. Admission repeats this under lock.
+  // Literal substring screening is a superset of trimmed ASCII-folded equality.
+  // Keep source/orphan matches too, then apply every exact conflict check below.
+  // Expanding JSONPath's result array avoids the measured set-estimate/JIT
+  // overhead while retaining every document reference in the filtered history.
+  const safe = await db.$queryRaw<{ id: bigint }[]>(Prisma.sql`
+    WITH p AS MATERIALIZED (SELECT *, ${sqlFold(Prisma.sql`wms_id`)} AS ref FROM insw_tracking_log WHERE company_code = ${company} AND id = ANY(${candidates}::bigint[])),
+    patterns AS MATERIALIZED (SELECT array_agg('%' || replace(replace(replace(ref,
+      chr(92), chr(92)||chr(92)), '%', chr(92)||'%'), '_', chr(92)||'_') || '%') AS refs FROM p),
+    w AS MATERIALIZED (SELECT action, wms_id, wms_request_payload->>'wms_id' AS payload_id,
+      ${sqlFold(Prisma.sql`wms_id`)} AS ref, ${sqlFold(Prisma.sql`wms_request_payload->>'wms_id'`)} AS payload_ref
+      FROM wms_transmission_logs CROSS JOIN patterns
+      WHERE (company_code = ${company} OR company_code IS NULL OR wms_request_payload->>'company_code' = ${String(company)})
+        AND (wms_id COLLATE "C" ILIKE ANY(patterns.refs)
+          OR (wms_request_payload->>'wms_id') COLLATE "C" ILIKE ANY(patterns.refs)
+          OR action LIKE 'WMS_PROCESS_INCOMING_GOODS%' AND wms_id IS NULL AND wms_request_payload->>'wms_id' IS NULL)),
+    q AS MATERIALIZED (SELECT wms_reference, ${sqlFold(Prisma.sql`wms_reference`)} AS ref,
+      ARRAY(SELECT ${sqlFold(Prisma.sql`value #>> '{}'`)} FROM jsonb_path_query(frozen_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan') v(value)) AS refs
+      FROM insw_queue_cycle WHERE company_code = ${company} AND operation = 'INCOMING'),
+    t AS MATERIALIZED (SELECT id, transaction_type, transaction_id, wms_id, queue_attempt_id, insw_status, sent_at, metadata, insw_request_payload,
+      ${sqlFold(Prisma.sql`wms_id`)} AS ref, ${sqlFold(Prisma.sql`metadata->>'reference'`)} AS metadata_ref,
+      ARRAY(SELECT ${sqlFold(Prisma.sql`value #>> '{}'`)} FROM jsonb_array_elements(jsonb_path_query_array(insw_request_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan')) v(value)) AS refs
+      FROM insw_tracking_log CROSS JOIN patterns WHERE company_code = ${company}
+        AND (transaction_type IN ('incoming','capital_goods_in') AND (transaction_id IN (SELECT transaction_id FROM p) OR wms_id IS NULL OR wms_id = '')
+          OR wms_id COLLATE "C" ILIKE ANY(patterns.refs)
+          OR (metadata->>'reference') COLLATE "C" ILIKE ANY(patterns.refs)
+          OR EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_path_query_array(insw_request_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan')) v(value)
+            WHERE (value #>> '{}') COLLATE "C" ILIKE ANY(patterns.refs))))
+    SELECT p.id FROM p WHERE
+      NOT EXISTS (SELECT 1 FROM w WHERE w.ref = p.ref OR w.payload_ref = p.ref
+        OR w.action LIKE 'WMS_PROCESS_INCOMING_GOODS%' AND w.wms_id IS NULL AND w.payload_id IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM q WHERE q.wms_reference IS NULL OR q.ref = p.ref OR p.ref = ANY(q.refs))
+      AND NOT EXISTS (SELECT 1 FROM t WHERE t.id <> p.id AND (${currentTracking ?? null}::bigint IS NULL OR t.id <> ${currentTracking ?? null})
+        AND (t.transaction_type IN ('incoming','capital_goods_in') AND (t.transaction_id = p.transaction_id OR t.wms_id IS NULL OR t.wms_id = '')
+          OR t.ref = p.ref OR t.metadata_ref = p.ref OR p.ref = ANY(t.refs))
+        AND NOT ((t.id < p.id AND t.transaction_type = 'capital_goods_in' AND t.transaction_id = p.transaction_id AND t.wms_id = p.wms_id
+          AND t.queue_attempt_id IS NULL AND t.insw_status IN ('FAILED','REJECTED','UNKNOWN') AND t.sent_at IS NOT NULL
+          AND t.metadata->>'provenance' = 'LOCAL_CAPITAL_GOODS_IN_V2'
+          AND t.metadata->>'company' = p.metadata->>'company' AND t.metadata->>'id' = p.metadata->>'id' AND t.metadata->>'reference' = p.metadata->>'reference'
+          AND t.metadata->>'date' = p.metadata->>'date' AND t.metadata->>'version' = p.metadata->>'version'
+          AND t.metadata->>'sourceHash' = p.metadata->>'sourceHash' AND t.metadata->>'mappingHash' = p.metadata->>'mappingHash'
+          AND t.metadata->>'destination' = p.metadata->>'destination' AND t.metadata->>'endpoint' = p.metadata->>'endpoint'
+          AND t.metadata->>'destinationBinding' = p.metadata->>'destinationBinding'
+          AND t.metadata#>>'{capitalGoodsInOutcome,evidence,state}' = 'COMPLETE'
+          AND t.metadata#>>'{capitalGoodsInOutcome,state}' IN ('UNKNOWN','REJECTED')
+          AND t.insw_request_payload = p.insw_request_payload) IS TRUE))`);
+  const safeIds = new Set(safe.map(l => String(l.id)));
+  for (const id of eligible.keys()) if (!safeIds.has(id)) eligible.delete(id);
   return eligible;
 }
 export async function sendReceipt(db: PrismaClient, actor: Actor, scope: Scope, version: number, manual?: { parent: bigint; reason: string; commitment: boolean }) {

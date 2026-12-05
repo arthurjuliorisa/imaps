@@ -53,7 +53,8 @@ const messages: Record<string, string> = {
   BATCH_LIMIT: 'Select between 1 and 100 receipt dates.',
   BATCH_LIMIT_OR_SCOPE: 'Refresh the current company page with no more than 100 receipts.',
   AMBIGUOUS_SOURCE_TUPLE: 'The receipt identity is ambiguous. Ask an administrator to check the exact date and reference.',
-  STOCK_CALCULATION_FAILED: 'Stock processing failed. Refresh the saved receipt status and ask an administrator to review the calculation before using Process stock.',
+  STOCK_PROGRESS_CHANGED: 'Stock progress changed. Check the saved receipt before continuing.',
+  STOCK_CALCULATION_FAILED: 'Stock processing failed. Refresh the saved receipt status and ask an administrator to review the calculation before using Retry Stock.',
 };
 for (const code of ['WORKBOOK_COMPRESSED_LIMIT','WORKBOOK_INFLATED_LIMIT','WORKBOOK_CELL_OR_ROW_LIMIT','ZIP_ENTRY_LIMIT']) messages[code] = 'The workbook exceeds import limits (20 MiB compressed, 40 MiB expanded, 1,000 rows / 100 groups). Reduce its size.';
 for (const code of ['INVALID_ZIP_DIRECTORY','INVALID_ZIP_HEADER','ZIP_HEADER_MISMATCH','ZIP_SIZE_MISMATCH','INVALID_WORKBOOK_XML','UNSAFE_WORKBOOK_PART','UNSUPPORTED_ZIP_ENTRY']) messages[code] = 'The workbook is invalid or unsupported. Export a fresh .xlsx using the template and plain text cells.';
@@ -110,5 +111,5 @@ export function uncertainRequest(error: unknown) {
 export function commandOutcome(action: 'submit' | 'send' | 'stock-retry', result: { state?: string; locked?: boolean }) {
   if (action === 'send') return result.state === 'SUCCESS' ? { success: true, message: 'INSW: SUCCESS' } : { success: false, message: `INSW: ${['REJECTED','UNKNOWN','REPAIR_NEEDED','PREP_FAILED'].includes(result.state ?? '') ? result.state : 'review required'}. Check receipt and provider evidence with an administrator; do not resend.` };
   if (action === 'submit') return result.locked === true ? { success: true, message: 'BZ receipt permanently locked. No transmission requested.' } : { success: false, message: errorMessage('submit') };
-  return result.state === 'COMPLETE' ? { success: true, message: 'Stock: COMPLETE' } : { success: false, message: result.state === 'PENDING' ? 'Stock: PENDING. Refresh status; remaining work can be processed with Process stock.' : result.state === 'FAILED' ? messages.STOCK_CALCULATION_FAILED : errorMessage('stock-retry') };
+  return result.state === 'COMPLETE' ? { success: true, message: 'Stock: COMPLETE' } : { success: false, message: result.state === 'PENDING' ? 'Stock: PENDING. Refresh status; remaining work can be processed with Retry Stock.' : result.state === 'FAILED' ? messages.STOCK_CALCULATION_FAILED : errorMessage('stock-retry') };
 }

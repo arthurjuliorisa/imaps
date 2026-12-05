@@ -162,6 +162,35 @@ for (const provider of providerCases) test(`production Send atomically retains $
       const { logResendEligibility } = await import('../lib/insw-log-actions');
       const parent = history[0]; const priorEvidence = structuredClone(parent); const priorBody = parent.insw_request_payload;
       assert.equal((await logResendEligibility(db,1370,[parent])).has(String(parent.id)),true);
+      // A mixed page must retain the actionable direct failure while excluding
+      // success, incomplete evidence and synthetic queue rows from history work.
+      const successful = { ...structuredClone(parent), id: BigInt(100), insw_status: 'SUCCESS' };
+      const incomplete = { ...structuredClone(parent), id: BigInt(101) };
+      incomplete.metadata.capitalGoodsInOutcome.evidence.state = 'UNAVAILABLE';
+      const historyQueries: any[] = [];
+      const logReads: any[] = [];
+      const mixedDb = { ...db,
+        insw_tracking_log: { ...db.insw_tracking_log, findMany: async (args: any) => {
+          logReads.push(args.where);
+          return [parent, successful, incomplete].filter(l => args.where.id.in.includes(l.id) && l.company_code === args.where.company_code);
+        } },
+        $queryRaw: async (query: any) => {
+          if (query.sql.includes('WITH p AS MATERIALIZED')) historyQueries.push(query);
+          return db.$queryRaw(query);
+        },
+      };
+      const mixed = [parent, successful, incomplete,
+        { id: 'queue:pending', transaction_type: 'incoming', insw_status: 'NO_ATTEMPT_LOG', queue_attempt_id: null },
+        { id: '102', transaction_type: 'incoming', insw_status: 'FAILED', queue_attempt_id: 'ordinary-attempt' }];
+      for (const copies of [1, 10]) {
+        historyQueries.length = 0; logReads.length = 0;
+        assert.deepEqual([...await logResendEligibility(mixedDb,1370,Array.from({ length: copies }, () => mixed).flat())], [String(parent.id)]);
+        assert.equal(logReads.length, 1);
+        assert.equal(logReads[0].company_code, 1370);
+        assert.deepEqual(new Set(logReads[0].id.in), new Set([parent.id, incomplete.id]));
+        assert.equal(historyQueries.length, 1);
+        assert.deepEqual(historyQueries[0].values.filter(Array.isArray), [[parent.id]]);
+      }
       const eligible = () => capitalGoodsResendEvidence(db,1370,[parent.id]);
       for (const [key,value] of [['payloadHash','corrupt'],['destination','REAL'],['destinationBinding','wrong-account'],['sourceHash','bad'],['mappingHash','bad'],['date','2026-12-03'],['version',2],['armedAt',null]] as const) {
         const priorValue=parent.metadata[key]; parent.metadata[key]=value; assert.equal((await eligible()).size,0,key);parent.metadata[key]=priorValue;
@@ -293,4 +322,25 @@ test('transport deadline retains UNKNOWN without inventing HTTP evidence or perm
   assert.equal(retained?.state, 'UNKNOWN'); assert.equal(retained?.code, 'DEADLINE_OR_CANCELLATION');
   assert.equal(retained?.http, null); assert.equal(retained?.response, null); assert.equal(retained?.evidence.state, 'UNAVAILABLE');
   assert.equal((await performSingleAttempt(h.steps)).code, 'EXISTING_CLAIM_READ_STATUS');
+});
+
+test('nonactionable mixed Logs page skips eligibility reads and preserves WMS failure eligibility lookup', async () => {
+  const { logResendEligibility } = await import('../lib/insw-log-actions');
+  const logs = Array.from({ length: 50 }, (_, i) => ({
+    id: String(i + 2),
+    transaction_type: i % 2 ? 'capital_goods_in' : 'incoming',
+    insw_status: i % 3 === 0 ? 'FAILED' : 'SUCCESS',
+    queue_attempt_id: i % 2 ? 'historical-linked-attempt' : null,
+  }));
+  let queries = 0;
+  const db = {
+    insw_tracking_log: { findMany: async () => { throw Error('Unexpected Capital Goods payload read'); } },
+    $queryRaw: async () => { queries++; return []; },
+  };
+  assert.equal((await logResendEligibility(db as never, 1370, logs)).size, 0);
+  assert.equal(queries, 0);
+  assert.equal((await logResendEligibility(db as never, 1370, [
+    ...logs.slice(1), { id: '1', transaction_type: 'incoming', insw_status: 'FAILED' },
+  ])).size, 0);
+  assert.equal(queries, 1);
 });

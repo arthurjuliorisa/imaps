@@ -1,6 +1,6 @@
 import { prisma } from '@/lib/db/prisma';
 import { NextResponse } from 'next/server';
-import { operationalLogPage } from '@/lib/insw-queue/operational-logs';
+import { operationalLogRows, currentQueueStates } from '@/lib/insw-queue/operational-logs';
 import { logResendEligibility } from '@/lib/insw-log-actions';
 import { checkInswAuth } from '@/lib/insw-auth';
 import { validateCompanyCode } from '@/lib/company-validation';
@@ -55,7 +55,7 @@ export async function GET(request: Request) {
 
 
     // Paginate history and cycles without outcome logs together.
-    const { total: totalCount, logs } = await operationalLogPage(prisma, {
+    const { total: totalCount, logs } = await operationalLogRows(prisma, {
       company_code: companyCode,
       transaction_type: transactionType || undefined,
       insw_status: inswStatus || undefined,
@@ -66,11 +66,15 @@ export async function GET(request: Request) {
       offset,
     });
 
-    // Transform BigInt fields to strings for JSON serialization
-    const eligible = authCheck.grants.canEdit ? await logResendEligibility(prisma, companyCode, logs) : new Set<string>();
+    // Both lookups need the page identities, but neither depends on the other.
+    const [states, eligible] = await Promise.all([
+      currentQueueStates(prisma, companyCode, logs.flatMap(log => log.queue_id ? [log.queue_id] : [])),
+      authCheck.grants.canEdit ? logResendEligibility(prisma, companyCode, logs) : new Set<string>(),
+    ]);
     const serializedLogs = logs.map((log) => ({
       ...log,
       id: log.id.toString(),
+      current_queue: log.queue_id ? states.get(log.queue_id) ?? null : null,
       can_resend: authCheck.grants.canEdit && eligible.has(log.id.toString()),
     }));
 

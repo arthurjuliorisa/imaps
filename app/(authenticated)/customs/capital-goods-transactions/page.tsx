@@ -182,7 +182,7 @@ export default function CapitalGoodsTransactionsPage() {
     {
       field: 'actions',
       headerName: 'Actions',
-      width: 100,
+      width: 300,
       sortable: false,
       filterable: false,
       align: 'center',
@@ -192,7 +192,7 @@ export default function CapitalGoodsTransactionsPage() {
           {(() => {
             const t = receiptTuple(params.row);
             const value = t ? incomingStatus.receipts.get(`${t.id}/${t.incoming_date}/${t.reference}`) : undefined;
-            return value ? <ReceiptStatus key={receiptKey(value)} value={value} stale={incomingStatus.stale.has(receiptKey(value))} invalidate={incomingStatus.invalidate} refresh={incomingStatus.refresh} onSuccess={() => { void fetchData(); }} /> : null;
+            return value && String(value.company) === company ? <ReceiptStatus key={`${receiptKey(value)}/${value.version}`} value={value} stale={incomingStatus.stale.has(receiptKey(value))} invalidate={incomingStatus.invalidate} refresh={incomingStatus.refresh} onSuccess={() => { void fetchData(); }} /> : null;
           })()}
           {isAdmin && params.row.transactionType === 'OUT' && (
             <>

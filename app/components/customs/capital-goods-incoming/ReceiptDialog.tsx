@@ -10,8 +10,10 @@ import { INCOMING_CUSTOMS_TYPES } from '@/lib/validators/constants/customs-docum
 const line = () => ({ item_type: 'HIBE-M', item_code: '', item_name: '', hs_code: '', uom: '', qty: '', currency: 'IDR', amount: '' });
 const initial = () => ({ wms_id: '', incoming_date: new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Jakarta' }).format(new Date()), owner: '',
   customs_document_type: 'N', ppkek_number: 'N', customs_registration_date: 'N', incoming_evidence_number: '', invoice_number: '', invoice_date: '', shipper_name: '', items: [line()] });
-export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boolean; onClose: () => void; onSuccess: () => void; receipt?: ReceiptDTO }) {
-  const toast = useToast(); const [value, setValue] = useState(initial); const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [uncertain, setUncertain] = useState(false); const inFlight = useRef(false);
+export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boolean; onClose: () => void; onSuccess: (version?: number) => void; receipt?: ReceiptDTO }) {
+  const toast = useToast(); const [value, setValue] = useState(initial); const [busy, setBusy] = useState(false); const [processing, setProcessing] = useState(false); const [error, setError] = useState(''); const [uncertain, setUncertain] = useState(false); const inFlight = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
     if (!open || uncertain) return;
     setError('');
@@ -44,11 +46,44 @@ export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boo
         method: receipt ? 'PATCH' : 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(receipt ? { incoming_date: receipt.date, reference: receipt.reference, version: receipt.version, receipt: payload } : payload) });
       const result = await readResult(response, receipt ? 'edit' : 'save'); saved = true;
-      toast.success(`${receipt ? receipt.reference : result.receipts[0].reference}: saved. Check stock status before Send.`); onSuccess(); onClose();
+      if (!mounted.current) return;
+      const savedReceipt = receipt ? { ...receipt, version: result.version, stock: result.stock, continueStock: result.changed } : result.receipts[0];
+      const prefix = `${savedReceipt.reference}: saved.`;
+      let stock = savedReceipt.stock ?? { state: 'UNCONFIRMED' };
+      if (stock?.state === 'PENDING' && savedReceipt.continueStock && Number.isSafeInteger(savedReceipt.version) && savedReceipt.version > 0) {
+        setProcessing(true);
+        try {
+          for (let batch = 0; batch < 10 && stock.state === 'PENDING'; batch++) {
+            const previous = stock.remaining;
+            if (!Number.isSafeInteger(previous) || previous < 1 || previous > 1000) throw new Error('Unknown stock progress');
+            const response = await fetch(`/api/customs/capital-goods-incoming/${savedReceipt.id}/stock-retry`, {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(15_000),
+              body: JSON.stringify({ incoming_date: savedReceipt.date, reference: savedReceipt.reference, version: savedReceipt.version, expected_remaining: previous }),
+            });
+            stock = await readResult(response, 'stock-retry');
+            if (!mounted.current) return;
+            if (stock.state === 'PENDING' && !(Number.isSafeInteger(stock.remaining) && stock.remaining > 0 && stock.remaining < previous)
+              || stock.state === 'COMPLETE' && stock.remaining !== 0) throw new Error('Unknown stock progress');
+          }
+        } catch (error) {
+          if (!mounted.current) return;
+          toast.warning(`${prefix} ${requestMessage(error, 'stock-retry')}`);
+          stock = undefined;
+        }
+      }
+      if (stock !== undefined) switch (stock?.state) {
+        case 'COMPLETE': toast.success(`${prefix} Stock processing complete.`); break;
+        case 'PENDING': toast.warning(`${prefix} Stock processing was interrupted. Open this receipt to check its progress and use Retry Stock if available.`); break;
+        case 'FAILED': toast.warning(`${prefix} ${errorMessage('stock-retry', 'STOCK_CALCULATION_FAILED', stock.diagnostic)}`); break;
+        default: toast.warning(`${prefix} ${errorMessage('stock-retry', stock?.code, stock?.diagnostic)}`);
+      }
+      if (!receipt || result.changed) onSuccess(receipt ? result.version : undefined);
+      onClose();
     } catch (e) {
+      if (!mounted.current) return;
       const message = saved ? `Receipt saved. ${errorMessage('status')}` : requestMessage(e, receipt ? 'edit' : 'save'); setError(message); toast.error(message);
       if (saved || uncertainRequest(e)) setUncertain(true);
-    } finally { setBusy(false); inFlight.current = false; }
+    } finally { setProcessing(false); setBusy(false); inFlight.current = false; }
   };
   const field = (key: keyof Omit<typeof value, 'items'>, label: string, immutable = false) => <TextField key={key} fullWidth label={label} value={value[key]} disabled={busy || !!receipt && immutable}
     onChange={e => setValue(v => ({ ...v, [key]: e.target.value, ...(key === 'incoming_date' ? { wms_id: '' } : {}) }))} />;
@@ -59,7 +94,7 @@ export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boo
     </DialogTitle>
     <DialogContent sx={{ mt: 3 }}><Stack spacing={3} sx={{ textAlign: 'left' }}>
       {error && <Alert severity="error">{error}</Alert>}
-      <Alert severity="info">Save commits the receipt with separate stock processing. INSW requires an explicit Send. Reference and date stay fixed after Save.</Alert>
+      <Alert severity="info">Save records the receipt and starts stock processing. Reference and date stay fixed after Save.</Alert>
       <Box sx={{ p: 2, borderRadius: 1, border: '1px solid', borderColor: 'divider', bgcolor: theme => alpha(theme.palette.primary.main, 0.02), display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))' }, gap: 2 }}>
         {field('incoming_date', 'Incoming date (YYYY-MM-DD)', true)}
         <TextField fullWidth label={receipt ? "Reviewed FI reference" : "FI reference (optional preview)"} value={value.wms_id} slotProps={{ input: { readOnly: true } }} helperText={receipt ? undefined : "Leave unpreviewed to allocate on Save. A preview is non-reserving; Save uses that exact FI."} />
@@ -84,7 +119,7 @@ export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boo
       </Box>)}
       <Button variant="outlined" startIcon={<Add />} sx={{ alignSelf: 'flex-start', textTransform: 'none' }} onClick={() => setValue(v => ({ ...v, items: [...v.items, line()] }))} disabled={busy || value.items.length >= 1000}>Add item</Button>
     </Stack></DialogContent>
-    <DialogActions sx={{ px: 3, py: 2 }}>{uncertain && <Button onClick={onSuccess} disabled={busy}>Refresh saved receipts</Button>}<Button startIcon={<Close />} sx={{ textTransform: 'none' }} onClick={onClose} disabled={busy}>Cancel</Button><Button variant="contained" color="primary" startIcon={busy ? <CircularProgress size={20} /> : <Save />} sx={{ textTransform: 'none', borderRadius: 2, px: 3 }} onClick={save} disabled={busy || uncertain || !!receipt && !value.wms_id}>{busy ? 'Saving…' : 'Save receipt'}</Button></DialogActions>
+    <DialogActions sx={{ px: 3, py: 2 }}>{uncertain && <Button onClick={() => onSuccess()} disabled={busy}>Refresh saved receipts</Button>}<Button startIcon={<Close />} sx={{ textTransform: 'none' }} onClick={onClose} disabled={busy}>Cancel</Button><Button variant="contained" color="primary" startIcon={busy ? <CircularProgress size={20} /> : <Save />} sx={{ textTransform: 'none', borderRadius: 2, px: 3 }} onClick={save} disabled={busy || uncertain || !!receipt && !value.wms_id}>{processing ? 'Processing stock…' : busy ? 'Saving…' : 'Save receipt'}</Button></DialogActions>
   </Dialog>;
 }
 
