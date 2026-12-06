@@ -1,7 +1,7 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Dialog, DialogActions, DialogContent, DialogTitle, IconButton, Stack, Tooltip, Typography, Table, TableBody, TableCell, TableHead, TableRow } from '@mui/material';
-import { Edit, Delete, Send, Visibility } from '@mui/icons-material';
+import { Edit, Send, Visibility } from '@mui/icons-material';
 import type { OutgoingDTO } from '@/lib/capital-goods-outgoing/contracts';
 import type { CapitalGoodsTransaction } from '@/types/transaction';
 import { useToast } from '@/app/components/ToastProvider';
@@ -18,7 +18,7 @@ export function outgoingTuple(row: CapitalGoodsTransaction) {
 }
 export const outgoingKey = (value: OutgoingDTO) => `${value.company}/${value.id}/${value.date}/${value.reference}`;
 export function useOutgoingStatuses(rows: CapitalGoodsTransaction[], company: string) {
-  const [state, setState] = useState<{ rows: CapitalGoodsTransaction[]; context: string; create: boolean; loaded: boolean; receipts: Map<string, OutgoingDTO>; stale: Set<string>; error: string }>({ rows, context: company, create: false, loaded: false, receipts: new Map(), stale: new Set(), error: '' });
+  const [state, setState] = useState<{ rows: CapitalGoodsTransaction[]; context: string; create: boolean; loaded: boolean; companyType?: string; receipts: Map<string, OutgoingDTO>; stale: Set<string>; error: string }>({ rows, context: company, create: false, loaded: false, receipts: new Map(), stale: new Set(), error: '' });
   const current = useRef({ rows, company, generation: 0 });
   if (current.current.rows !== rows || current.current.company !== company) current.current = { rows, company, generation: current.current.generation + 1 };
   const scope = current.current;
@@ -30,7 +30,7 @@ export function useOutgoingStatuses(rows: CapitalGoodsTransaction[], company: st
     setState({ rows, context: company, create: false, loaded: false, receipts: new Map(), stale: new Set(), error: '' });
     fetch('/api/customs/capital-goods-transactions/out/status', { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tuples }) })
       .then(r => readOutgoingResult(r))
-      .then(result => { if (!controller.signal.aborted && matches(generation)) setState({ rows, context: company, create: !!result.feature?.create, loaded: true, stale: new Set(), error: '', receipts: new Map(result.transactions.filter((r: { owned: boolean }) => r.owned).map((r: OutgoingDTO) => [`${r.id}/${r.date}/${r.reference}`, r])) }); })
+      .then(result => { if (!controller.signal.aborted && matches(generation)) setState({ rows, context: company, create: !!result.feature?.create, loaded: true, companyType: result.feature?.type, stale: new Set(), error: '', receipts: new Map(result.transactions.filter((r: { owned: boolean }) => r.owned).map((r: OutgoingDTO) => [`${r.id}/${r.date}/${r.reference}`, r])) }); })
       .catch(e => { if (!controller.signal.aborted && matches(generation)) setState({ rows, context: company, create: false, loaded: false, receipts: new Map(), stale: new Set(), error: 'Unable to refresh OUT status. Reopen the transaction list.' }); });
     return () => controller.abort();
   }, [rows, company]);
@@ -62,11 +62,11 @@ export function useOutgoingStatuses(rows: CapitalGoodsTransaction[], company: st
     } finally { pendingKeys.delete(key); }
   };
   const visible = state.context === company && state.rows === rows;
-  return { ...state, receipts: visible ? state.receipts : new Map<string, OutgoingDTO>(), create: visible && state.create, loaded: visible && state.loaded, invalidate, refresh };
+  return { ...state, receipts: visible ? state.receipts : new Map<string, OutgoingDTO>(), create: visible && state.create, loaded: visible && state.loaded, companyType: visible ? state.companyType : undefined, invalidate, refresh };
 }
-export function OutgoingStatus({ value, stale, invalidate, refresh, onEdit, onDelete }: {
+export function OutgoingStatus({ value, stale, invalidate, refresh, onEdit }: {
   value: OutgoingDTO; stale: boolean; invalidate: (v: OutgoingDTO) => boolean; refresh: (v: OutgoingDTO) => Promise<OutgoingDTO>;
-  onEdit: () => void; onDelete: () => void;
+  onEdit: () => void;
 }) {
   const toast = useToast();
   const [open, setOpen] = useState(false), [confirm, setConfirm] = useState<'send' | 'submit' | null>(null);
@@ -103,19 +103,18 @@ export function OutgoingStatus({ value, stale, invalidate, refresh, onEdit, onDe
   };
   const doc = value.document;
   return <>
-    <Stack direction="row" spacing={1} alignItems="center">
+    <Stack direction="row" spacing={1} alignItems="center" sx={{ flexWrap: 'nowrap', whiteSpace: 'nowrap', '& .MuiButton-root': { minHeight: 36, px: 1.5 }, '& .MuiIconButton-root': { width: 36, height: 36 } }}>
       <Button size="small" startIcon={<Visibility />} onClick={() => { setConfirm(null); setOpen(true); }}>View</Button>
       {(['send', 'submit'] as const).filter(a => value.actions[a]).map(a => <Button key={a} size="small" variant="outlined" startIcon={<Send />} disabled={busy || stale}
         onClick={() => { setMessage(''); setConfirm(a); setOpen(true); }}>{a === 'send' ? 'Send INSW' : 'Submit'}</Button>)}
       {value.actions.edit && <Tooltip title="Edit"><span><IconButton size="small" color="primary" disabled={busy || stale} onClick={onEdit}><Edit fontSize="small" /></IconButton></span></Tooltip>}
-      {value.actions.delete && <Tooltip title="Delete"><span><IconButton size="small" color="error" disabled={busy || stale} onClick={onDelete}><Delete fontSize="small" /></IconButton></span></Tooltip>}
     </Stack>
     <Dialog open={open} onClose={busy ? undefined : () => setOpen(false)} maxWidth="md" fullWidth>
-      <DialogTitle>{value.reference}</DialogTitle>
+      <DialogTitle>Document Number: {value.reference}</DialogTitle>
       <DialogContent><Stack spacing={2}>
         <Typography>Saved v{value.version} · {value.locked ? 'Locked' : 'Open'} · Delivery {value.send}</Typography>
         <Typography>Date: {value.date} · Recipient: {doc.recipient_name}</Typography>
-        <Typography>Evidence: {doc.outgoing_evidence_number} · Invoice: {doc.invoice_number} ({doc.invoice_date})</Typography>
+        <Typography>Evidence Number: {doc.outgoing_evidence_number} · Invoice: {doc.invoice_number} ({doc.invoice_date})</Typography>
         <Typography>Customs: {doc.customs_document_type || '—'} · PPKEK: {doc.ppkek_number} · Registration: {doc.customs_registration_date || '—'}</Typography>
         <Table size="small"><TableHead><TableRow>{['Item', 'Name', 'Quantity', 'UOM', 'Currency', 'Amount', 'Incoming PPKEK'].map(v => <TableCell key={v}>{v}</TableCell>)}</TableRow></TableHead>
           <TableBody>{doc.items.map(i => <TableRow key={i.id}><TableCell>{i.item_type} / {i.item_code}</TableCell><TableCell>{i.item_name}</TableCell><TableCell>{i.qty}</TableCell><TableCell>{i.uom}</TableCell><TableCell>{i.currency}</TableCell><TableCell>{i.amount}</TableCell><TableCell>{i.incoming_ppkek_numbers.join(', ')}</TableCell></TableRow>)}</TableBody>

@@ -25,6 +25,7 @@ const messages: Record<string, string> = {
   UNAUTHORIZED: 'Sign in again before continuing.',
   INVALID_ORIGIN: 'Reopen this page from the application.',
   INVALID_DOCUMENT_DATE: 'Use a valid document date, no later than today.',
+  INVALID_EVIDENCE_NUMBER: 'Evidence number is required, must not exceed 50 characters and must contain no control characters.',
   EVIDENCE_NUMBER_TOO_LONG: 'Outgoing evidence number must not exceed 50 characters.',
   SAVE_KEY_REQUIRED: 'Reopen the OUT form before saving.',
   DUPLICATE_SAVE: 'This Save was already recorded. Refresh the transaction list before continuing.',
@@ -44,4 +45,12 @@ export function errorResponse(error: unknown): Response {
   return Response.json({ success: false, code: conflict ? 'SAVE_CONFLICT' : local ? e.code : 'OUT_REVIEW_REQUIRED',
     message: conflict ? 'Save conflict. Refresh before saving again.' : messages[e?.code ?? ''] || 'OUT source or delivery evidence requires review. Refresh its status and check INSW Logs.' },
   { status: conflict ? 409 : local ? e.status : 500 });
+}
+
+/** Same trimmed, nonblank, control-free 50-character semantics as managed CG IN. */
+export function managedEvidenceNumber(value: unknown): string {
+  if (typeof value !== 'string') throw new ReceiptError('INVALID_EVIDENCE_NUMBER', 400);
+  const evidence = value.trim();
+  if (!evidence || evidence.length > 50 || /[\x00-\x1f\x7f]/.test(evidence)) throw new ReceiptError('INVALID_EVIDENCE_NUMBER', 400);
+  return evidence;
 }

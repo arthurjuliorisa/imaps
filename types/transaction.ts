@@ -33,6 +33,7 @@ export interface ScrapTransaction {
 
 export interface CapitalGoodsTransaction {
   id: string;
+  wmsId?: string;
   sourceItemId?: number;
   companyName: string;
   transactionType: string;

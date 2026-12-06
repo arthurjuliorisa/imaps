@@ -24,7 +24,7 @@ function loadRoute(path: string, imports: Record<string, unknown>) {
   const exports: any = {};
   vm.runInNewContext(ts.transpileModule(readFileSync(path, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText,
     { exports, require: (name: string) => { assert.ok(name in imports, `Unexpected import ${name}`); return imports[name]; },
-      Response, Date, BigInt, Buffer, Set, Map, console: { log() {}, error() {} } });
+      Response, URL, Date, BigInt, Buffer, Set, Map, console: { log() {}, error() {} } });
   return exports;
 }
 function fixture() {
@@ -607,4 +607,103 @@ test('S07 missing stock evidence fails closed without fallback; zero change need
   assert.deepEqual(await stock.planOutgoingStock({} as never, 1370, [{ ...c, deduction: '0' }]), []);
   await assert.rejects(stock.planOutgoingStock(db, 1370, [{ ...c, uom: '' }]), /identity/);
   assert.equal(reads, 1);
+});
+
+test('managed manual evidence is trimmed, independent of FO/invoice, required and control-free; legacy blank fallback remains', async () => {
+  const { z } = await import('zod');
+  for (const evidence of [undefined, null, '', '   ', 'x'.repeat(51), 'bad\nnumber', 42]) {
+    const h = saveHarness(); h.imports.zod = { z };
+    const route = loadRoute('app/api/customs/capital-goods-transactions/out/route.ts', h.imports);
+    const response = await route.POST(manualRequest({ ...manualInput(), outgoingEvidenceNumber: evidence }));
+    assert.equal(response.status, 400); assert.equal((await response.json()).code, 'INVALID_EVIDENCE_NUMBER');
+    assert.equal(h.state.headers.length, 0); assert.equal(h.state.snapshots, 0);
+  }
+  const h = saveHarness(); h.imports.zod = { z };
+  const route = loadRoute('app/api/customs/capital-goods-transactions/out/route.ts', h.imports);
+  assert.equal((await route.POST(manualRequest({ ...manualInput(), outgoingEvidenceNumber: '  SURAT-JALAN  ' }))).status, 201);
+  const header = h.state.headers[0];
+  assert.equal(header.wms_id, scope.reference); assert.equal(header.outgoing_evidence_number, 'SURAT-JALAN');
+  assert.notEqual(header.invoice_number, header.wms_id); assert.notEqual(header.invoice_number, header.outgoing_evidence_number);
+  const { workflow, saveKey: key, ...legacy } = manualInput();
+  assert.equal((await route.POST(manualRequest({ ...legacy, outgoingEvidenceNumber: '' }))).status, 201);
+  assert.equal(h.state.headers[1].outgoing_evidence_number, h.state.headers[1].wms_id);
+});
+
+test('evidence-only header edit persists/read-backs independently, skips stock, and respects current version and finalization', async () => {
+  const h = await managedEditHarness();
+  h.f.tx.outgoing_goods.update = async ({ data }: any) => { Object.assign(h.f.header, data); return h.f.header; };
+  assert.equal((await h.put(10, { outgoingEvidenceNumber: '  NEW-EVIDENCE  ' })).status, 200);
+  assert.equal(repository.sourceInput({ header: h.f.header, items: h.f.items, control: h.f.control }).outgoing_evidence_number, 'NEW-EVIDENCE');
+  assert.equal(h.f.header.wms_id, scope.reference); assert.equal(h.f.header.invoice_number, 'INV');
+  assert.equal(h.history.queries.length, 0); assert.equal(h.state.refresh.length, 0);
+  assert.equal((await h.put(10, { outgoingEvidenceNumber: 'STALE' })).status, 409);
+  for (const state of ['SEZ', 'BZ', 'FROZEN']) {
+    const locked = await managedEditHarness();
+    if (state === 'FROZEN') locked.f.control.send_state = state; else locked.f.control.lock_kind = state;
+    assert.equal((await locked.put(10, { outgoingEvidenceNumber: 'LOCKED' })).status, 409);
+    assert.equal(locked.state.writes, 0); assert.equal(locked.f.header.outgoing_evidence_number, 'EVIDENCE');
+  }
+  for (const evidence of ['', 'x'.repeat(51), 'bad\nnumber']) {
+    const invalid = await managedEditHarness();
+    assert.equal((await invalid.put(10, { outgoingEvidenceNumber: evidence })).status, 400);
+    assert.equal(invalid.f.control.version, 1); assert.equal(invalid.state.writes, 0);
+  }
+});
+
+test('DATE range uses explicit calendar parameters for both count/page and mixed IN/OUT, independent of creation date', async () => {
+  const rows = ['2026-12-02', '2026-12-03', '2026-12-04', '2026-12-05'].flatMap(day => ['IN', 'OUT'].map((type, n) => ({
+    id: n + 1, transaction_type: type, wms_id: `${type}-${day}`, source_item_id: n + 10,
+    company_code: 1370, doc_date: day, transaction_date: day, sort_date: day, created_at: '2026-12-06T23:59:59Z', item_code: 'M',
+  })));
+  for (const [start, end, expected] of [['2026-12-03','2026-12-03',2], ['2026-12-02','2026-12-03',4], ['2026-12-03','2026-12-04',4], ['2026-12-04','2026-12-04',2]]) {
+    const queries: any[] = [];
+    const route = loadRoute('app/api/customs/capital-goods-transactions/route.ts', {
+      'next/server': { NextResponse }, '@/lib/prisma': { prisma: { $queryRawUnsafe: async (sql: string, ...params: any[]) => {
+        queries.push({ sql, params }); assert.deepEqual(params.slice(0,4), [1370, '%M%', start, end]);
+        for (const col of ['ig.incoming_date', 'og.outgoing_date']) {
+          assert.ok(sql.includes(`${col} >= $3::date`)); assert.ok(sql.includes(`${col} <= $4::date`));
+        }
+        assert.doesNotMatch(sql, /created_at\s*[<>]=|DATE\(ig\.|DATE\(og\./);
+        const filtered = rows.filter(r => r.doc_date >= params[2] && r.doc_date <= params[3]);
+        return sql.includes('COUNT(*)') ? [{ total: BigInt(filtered.length) }] : filtered.slice(params[5], params[5] + params[4]);
+      } } },
+      '@/lib/api-auth': { checkAuth: async () => ({ authenticated: true, session: { user: {} } }) },
+      '@/lib/company-validation': { validateCompanyCode: () => ({ success: true, companyCode: 1370 }) },
+      '@/lib/bigint-serializer': { serializeBigInt: (v: any) => v },
+      '@/lib/customs/reporting-uom': { loadReportingUomLookup: async () => () => 'PCE' },
+    });
+    const response = await route.GET(new Request(`https://offline.invalid/list?startDate=${start}&endDate=${end}&search=M&page=1&pageSize=10`));
+    assert.equal(response.status, 200); const body = await response.json();
+    assert.equal(body.data.length, expected); assert.equal(body.pagination.totalRecords, expected);
+    assert.equal(queries.length, 2); assert.deepEqual(queries[1].params.slice(-2), [10,0]);
+    if (start === end) assert.ok(body.data.every((r: any) => r.docDate === start));
+  }
+  // DATE has no time component: Jakarta midnight is the prior UTC day at 17:00.
+  const jakartaDay = (instant: string) => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Jakarta' }).format(new Date(instant));
+  assert.equal(jakartaDay('2026-12-02T16:59:59.999Z'), '2026-12-02');
+  assert.equal(jakartaDay('2026-12-02T17:00:00.000Z'), '2026-12-03');
+  assert.equal(jakartaDay('2026-12-03T16:59:59.999Z'), '2026-12-03');
+  assert.equal(jakartaDay('2026-12-03T17:00:00.000Z'), '2026-12-04');
+});
+
+test('four converter paths serialize WMS identity rather than deliberately different evidence/invoice', async () => {
+  const queries: string[] = [];
+  const db: any = { $queryRawUnsafe: async (sql: string) => { queries.push(sql); return [{ id: 7, wms_id: 'DOCUMENT-WMS', doc_number: 'DELIVERY-EVIDENCE', invoice_number: 'INVOICE-DIFFERENT',
+    doc_date: new Date(scope.date), reg_date: new Date(scope.date), company_code: 1370, company_name: 'Company', shipper_name: 'Supplier', recipient_name: 'Recipient',
+    is_non_facility: true, type_code: 'HIBE-M', item_code: 'M', item_name: 'Machine', unit: 'PCS', quantity: 1, value_amount: 2 }]; },
+    insw_uom_mapping: { findMany: async () => [{ wms_uom: 'PCS', insw_uom: 'PCE', is_active: true }] } };
+  const converter = new INSWIntegrationService('offline', 'offline', true, db);
+  for (const [name, activity, convert] of [
+    ['regular IN','30', () => converter.convertPemasukanToINSW(1370,[7])],
+    ['regular OUT','31', () => converter.convertPengeluaranToINSWByIds(1370,[7])],
+    ['CG IN','30', () => converter.convertPemasukanToINSW(1370,[7],scope.date)],
+    ['CG OUT','31', () => converter.convertCapitalGoodsOutToINSWByWmsIds(1370,['DOCUMENT-WMS'],{ id: 7, date: scope.date })],
+  ] as const) {
+    const payload = JSON.parse(JSON.stringify(await convert()));
+    assert.equal(String(payload.data[0].kdKegiatan), activity, name);
+    assert.equal(payload.data[0].dokumenKegiatan[0].nomorDokKegiatan, 'DOCUMENT-WMS', name);
+    assert.ok(!JSON.stringify(payload).includes('INVOICE-DIFFERENT'));
+  }
+  assert.equal(queries.length, 4);
+  assert.match(queries[2], /doc_date = \$3::date/); assert.match(queries[3], /id = \$3 AND doc_date = \$4::date/);
 });

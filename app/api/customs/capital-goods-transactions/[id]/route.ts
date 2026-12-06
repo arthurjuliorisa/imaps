@@ -1,5 +1,5 @@
 import { planOutgoingStock, refreshOutgoingStock } from '@/lib/capital-goods-outgoing/stock';
-import { authorize, errorResponse, ReceiptError, fail, scopeFrom, type Control } from '@/lib/capital-goods-outgoing/contracts';
+import { authorize, errorResponse, ReceiptError, managedEvidenceNumber, fail, scopeFrom, type Control } from '@/lib/capital-goods-outgoing/contracts';
 import { mutationControl, bumpVersion } from '@/lib/capital-goods-outgoing/lifecycle';
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
@@ -213,6 +213,7 @@ export async function PUT(
       await tx.outgoing_goods.update({
         where: { id: actualId },
         data: {
+          ...(owned && body.outgoingEvidenceNumber !== undefined ? { outgoing_evidence_number: managedEvidenceNumber(body.outgoingEvidenceNumber) } : {}),
           ppkek_number: ppkekNumber || '',
           customs_registration_date: registrationDate ? new Date(registrationDate) : undefined,
           customs_document_type: documentType || '',

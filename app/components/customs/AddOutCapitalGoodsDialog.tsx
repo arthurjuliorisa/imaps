@@ -137,8 +137,8 @@ export function AddOutCapitalGoodsDialog({
       newErrors.date = 'Date cannot be in the future';
     }
 
-    if (formData.outgoingEvidenceNumber.length > 255) {
-      newErrors.outgoingEvidenceNumber = 'Evidence number cannot exceed 255 characters';
+    if (!formData.outgoingEvidenceNumber.trim() || formData.outgoingEvidenceNumber.trim().length > 50 || /[\x00-\x1f\x7f]/.test(formData.outgoingEvidenceNumber.trim())) {
+      newErrors.outgoingEvidenceNumber = 'Evidence number is required, must not exceed 50 characters and must contain no control characters.';
     }
 
     if (!formData.itemCode.trim()) {
@@ -236,7 +236,7 @@ export function AddOutCapitalGoodsDialog({
           registrationDate: formData.registrationDate?.format('YYYY-MM-DD') || undefined,
           documentType: formData.documentType || undefined,
           incomingPpkekNumbers: formData.incomingPpkekNumbers.length > 0 ? formData.incomingPpkekNumbers : undefined,
-          outgoingEvidenceNumber: formData.outgoingEvidenceNumber || undefined,
+          outgoingEvidenceNumber: formData.outgoingEvidenceNumber.trim(),
         }),
       });
 
@@ -578,18 +578,20 @@ export function AddOutCapitalGoodsDialog({
               }
             />
 
+            <TextField fullWidth label="Document Number" value="Generated on Save" disabled />
             <TextField
               fullWidth
-              label="Outgoing Evidence Number"
+              required
+              label="Evidence Number"
               value={formData.outgoingEvidenceNumber}
               onChange={(e) => {
                 setFormData((prev) => ({ ...prev, outgoingEvidenceNumber: e.target.value }));
                 setErrors((prev) => ({ ...prev, outgoingEvidenceNumber: undefined }));
               }}
-              placeholder="Leave empty to auto-generate from system"
+              placeholder="Delivery note / Surat Jalan"
               error={!!errors.outgoingEvidenceNumber}
               helperText={
-                errors.outgoingEvidenceNumber || 'Optional: Enter custom evidence number or leave blank for auto-generation'
+                errors.outgoingEvidenceNumber || 'Required · maximum 50 characters'
               }
             />
 

@@ -9,7 +9,7 @@ import { createInswIntegrationService } from '@/lib/services/insw-service.factor
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { allocateOutgoingReference, outgoingDocumentDate } from '@/lib/capital-goods-outgoing/reference';
-import { authorize, errorResponse, ReceiptError } from '@/lib/capital-goods-outgoing/contracts';
+import { authorize, errorResponse, ReceiptError, managedEvidenceNumber } from '@/lib/capital-goods-outgoing/contracts';
 import { assertSaveKey, registerOutgoing, localWorkflow } from '@/lib/capital-goods-outgoing/repository';
 
 /**
@@ -125,11 +125,12 @@ export async function POST(request: Request) {
       const company = await prisma.companies.findUnique({ where: { code: companyCode } });
       if (!company || company.status !== 'ACTIVE' || company.deleted_at || !['BZ', 'SEZ'].includes(company.company_type ?? '')) return NextResponse.json({ message: 'Active BZ/SEZ company required' }, { status: 403 });
     }
+    const manualEvidence = managed ? managedEvidenceNumber(body.outgoingEvidenceNumber) : undefined;
     let validatedData: OutgoingCapitalGoodsInput;
 
     try {
       const documentDate = managed ? outgoingDocumentDate(body.date) : undefined;
-      validatedData = OutgoingCapitalGoodsSchema.parse(documentDate ? { ...body, date: documentDate } : body);
+      validatedData = OutgoingCapitalGoodsSchema.parse(documentDate ? { ...body, date: documentDate, outgoingEvidenceNumber: manualEvidence } : body);
       if (documentDate) validatedData.date = documentDate;
     } catch (error) {
       if (error instanceof z.ZodError) {
@@ -197,8 +198,8 @@ export async function POST(request: Request) {
       const stockPlan = managed ? await planOutgoingStock(tx, companyCode, [{ itemType, itemCode, itemName, uom, date, deduction: qty }]) : [];
       const wmsId = managed ? await allocateOutgoingReference(tx, companyCode, date) : generateWmsId(itemType);
       const invoiceNumber = generateInvoiceNumber();
-      // Use provided outgoingEvidenceNumber or auto-generate from wmsId if not provided
-      const evidenceNumber = outgoingEvidenceNumber?.trim() || wmsId;
+      // Only historical/discriminator-free callers retain the WMS fallback.
+      const evidenceNumber = managed ? manualEvidence! : outgoingEvidenceNumber?.trim() || wmsId;
       if (managed && evidenceNumber.length > 50) throw new ReceiptError('EVIDENCE_NUMBER_TOO_LONG', 400);
 
       // 2. Create outgoing_goods record

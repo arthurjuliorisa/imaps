@@ -45,6 +45,8 @@ test('modal opens without a request; pending is immediate, duplicates blocked, s
   const old = global.fetch;
   global.fetch = (async (url: any, init: any) => { calls.push({ url: String(url), body: JSON.parse(init.body) }); return calls.length === 1 ? command.promise : status({ ...value, stock: 'COMPLETE', actions: { ...value.actions, stockRetry: false } }); }) as typeof fetch;
   try {
+    assert.equal(nodes(render()).find(n => n.type === 'Stack').props.sx['& .MuiIconButton-root'].height, 36);
+    assert.equal(nodes(render()).find(n => n.type === 'Stack').props.spacing, 1);
     button(render(), 'View').props.onClick();
     assert.equal(nodes(render()).find(n => n.type === 'Dialog').props.open, true); assert.equal(calls.length, 0);
     const action = button(render(), 'Retry Stock'); const run = action.props.onClick(); await action.props.onClick();
@@ -70,8 +72,8 @@ test('batch cache rejects late company/list results, deduplicates rows, and acce
   const render = () => h.render(() => h.exports.useReceiptStatuses(rows, company));
   const old = global.fetch; global.fetch = ((url: any, init: any) => { const d = deferred(); requests.push({ ...d, body: JSON.parse(init.body), signal: init.signal }); return d.promise; }) as typeof fetch;
   try {
-    render(); assert.equal(requests[0].body.tuples.length, 1); requests[0].resolve(status()); await tick();
-    let hook = render(); assert.equal(hook.receipts.size, 1); assert.equal(hook.invalidate(value), true); assert.equal(hook.invalidate(value), false);
+    assert.equal(render().loaded, false); assert.equal(requests[0].body.tuples.length, 1); requests[0].resolve(status()); await tick();
+    let hook = render(); assert.equal(hook.loaded, true); assert.equal(hook.receipts.size, 1); assert.equal(hook.invalidate(value), true); assert.equal(hook.invalidate(value), false);
     const refreshing = hook.refresh(value); assert.equal(requests[1].body.tuples.length, 1); assert.ok(requests[1].signal);
     requests[1].resolve(status({ ...value, version: 0 })); await assert.rejects(refreshing); hook = render(); assert.equal(hook.stale.size, 1);
     assert.equal(hook.invalidate(value), true); const retry = hook.refresh(value); requests[2].resolve(status({ ...value, stock: 'COMPLETE' })); await retry;
@@ -234,7 +236,10 @@ test('Capital Goods grid routes exact owned receipts to dedicated actions and pr
     const buttons = (tree: any) => nodes(tree).filter(n => n.type === 'IconButton').map(n => n.props['aria-label']);
     assert.equal(cell().props.value, sez);
     assert.equal(nodes(action({ ...row, wmsId: 'ordinary' })).some(n => n.type === 'ReceiptStatus'), false);
-    assert.equal(nodes(action({ ...row, transactionType: 'OUT' })).filter(n => n.type === 'IconButton').length, 2);
+    const legacyOutActions = nodes(action({ ...row, transactionType: 'OUT' }));
+    assert.equal(legacyOutActions.filter(n => n.type === 'IconButton').length, 1);
+    assert.ok(legacyOutActions.some(n => n.type === 'Tooltip' && n.props.title === 'Edit'));
+    assert.ok(!legacyOutActions.some(n => n.type === 'Tooltip' && n.props.title === 'Delete'));
     const render = () => receiptComponent.render(() => local.ReceiptStatus(cell().props));
     assert.deepEqual(buttons(render()), ['Edit']);
     button(render(), 'View').props.onClick();

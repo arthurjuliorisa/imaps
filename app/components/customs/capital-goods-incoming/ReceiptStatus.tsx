@@ -15,7 +15,7 @@ export function receiptTuple(row: CapitalGoodsTransaction) {
 }
 export const receiptKey = (value: ReceiptDTO) => `${value.company}/${value.id}/${value.date}/${value.reference}`;
 export function useReceiptStatuses(rows: CapitalGoodsTransaction[], company: string) {
-  const [state, setState] = useState<{ rows: CapitalGoodsTransaction[]; context: string; create: boolean; receipts: Map<string, ReceiptDTO>; stale: Set<string>; error: string }>({ rows, context: company, create: false, receipts: new Map(), stale: new Set(), error: '' });
+  const [state, setState] = useState<{ rows: CapitalGoodsTransaction[]; context: string; create: boolean; loaded: boolean; receipts: Map<string, ReceiptDTO>; stale: Set<string>; error: string }>({ rows, context: company, create: false, loaded: false, receipts: new Map(), stale: new Set(), error: '' });
   const current = useRef({ rows, company, generation: 0 });
   if (current.current.rows !== rows || current.current.company !== company) current.current = { rows, company, generation: current.current.generation + 1 };
   const scope = current.current;
@@ -24,11 +24,11 @@ export function useReceiptStatuses(rows: CapitalGoodsTransaction[], company: str
     const controller = new AbortController();
     const generation = current.current.generation;
     const tuples = [...new Map(rows.flatMap(row => { const t = receiptTuple(row); return t ? [[JSON.stringify(t), t] as const] : []; })).values()];
-    setState({ rows, context: company, create: false, receipts: new Map(), stale: new Set(), error: '' });
+    setState({ rows, context: company, create: false, loaded: false, receipts: new Map(), stale: new Set(), error: '' });
     fetch('/api/customs/capital-goods-incoming/status', { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tuples }) })
       .then(r => readResult(r, 'status'))
-      .then(result => { if (!controller.signal.aborted && matches(generation)) setState({ rows, context: company, create: !!result.feature?.create, stale: new Set(), error: '', receipts: new Map(result.receipts.filter((r: { owned: boolean }) => r.owned).map((r: ReceiptDTO) => [`${r.id}/${r.date}/${r.reference}`, r])) }); })
-      .catch(e => { if (!controller.signal.aborted && matches(generation)) setState({ rows, context: company, create: false, receipts: new Map(), stale: new Set(), error: requestMessage(e, 'status') }); });
+      .then(result => { if (!controller.signal.aborted && matches(generation)) setState({ rows, context: company, create: !!result.feature?.create, loaded: true, stale: new Set(), error: '', receipts: new Map(result.receipts.filter((r: { owned: boolean }) => r.owned).map((r: ReceiptDTO) => [`${r.id}/${r.date}/${r.reference}`, r])) }); })
+      .catch(e => { if (!controller.signal.aborted && matches(generation)) setState({ rows, context: company, create: false, loaded: false, receipts: new Map(), stale: new Set(), error: requestMessage(e, 'status') }); });
     return () => controller.abort();
   }, [rows, company]);
   const pending = useRef({ scope, keys: new Set<string>() });
@@ -59,7 +59,7 @@ export function useReceiptStatuses(rows: CapitalGoodsTransaction[], company: str
     } finally { pendingKeys.delete(key); }
   };
   const visible = state.context === company && state.rows === rows;
-  return { ...state, receipts: visible ? state.receipts : new Map<string, ReceiptDTO>(), create: visible && state.create, invalidate, refresh };
+  return { ...state, receipts: visible ? state.receipts : new Map<string, ReceiptDTO>(), create: visible && state.create, loaded: visible && state.loaded, invalidate, refresh };
 }
 export function ReceiptStatus({ value, stale = false, invalidate, refresh, onSuccess }: { value?: ReceiptDTO; stale?: boolean; invalidate: (value: ReceiptDTO) => boolean; refresh: (value: ReceiptDTO) => Promise<ReceiptDTO>; onSuccess: () => void }) {
   const toast = useToast(); const [open, setOpen] = useState(false); const [editing, setEditing] = useState(false); const [confirm, setConfirm] = useState<'submit' | 'send' | null>(null); const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [feedback, setFeedback] = useState(''); const [blocked, setBlocked] = useState(false); const [uncertain, setUncertain] = useState<'submit' | 'send' | 'stock-retry' | null>(null); const [refreshing, setRefreshing] = useState(false); const inFlight = useRef(false);
@@ -107,7 +107,7 @@ export function ReceiptStatus({ value, stale = false, invalidate, refresh, onSuc
     }
   };
   return <>
-    <Stack direction="row" spacing={1} alignItems="center">
+    <Stack direction="row" spacing={1} alignItems="center" sx={{ flexWrap: 'nowrap', whiteSpace: 'nowrap', '& .MuiButton-root': { minHeight: 36, px: 1.5 }, '& .MuiIconButton-root': { width: 36, height: 36 } }}>
       <Tooltip title={label}>
         <Button size="small" variant="text" startIcon={<Visibility />} onClick={() => { setConfirm(null); setOpen(true); if (!blocked) setError(''); }}>View</Button>
       </Tooltip>

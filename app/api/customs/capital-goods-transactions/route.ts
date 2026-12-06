@@ -71,6 +71,14 @@ export async function GET(request: Request) {
 
     const offset = (page - 1) * pageSize;
 
+    // Document columns are PostgreSQL DATE. Keep calendar strings as DATE parameters,
+    // avoiding implicit DATE/timestamptz comparison in the database session timezone.
+    for (const value of [startDate, endDate]) {
+      if (value && (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value)) {
+        return NextResponse.json({ message: 'Use a valid YYYY-MM-DD document date.' }, { status: 400 });
+      }
+    }
+
     // Build date filter conditions
     let dateFilterIncoming = '';
     let dateFilterOutgoing = '';
@@ -111,18 +119,16 @@ export async function GET(request: Request) {
     }
 
     if (startDate) {
-      const startDateObj = new Date(startDate);
-      dateFilterIncoming += ` AND ig.incoming_date >= $${paramIndex}`;
-      dateFilterOutgoing += ` AND og.outgoing_date >= $${paramIndex}`;
-      params.push(startDateObj);
+      dateFilterIncoming += ` AND ig.incoming_date >= $${paramIndex}::date`;
+      dateFilterOutgoing += ` AND og.outgoing_date >= $${paramIndex}::date`;
+      params.push(startDate);
       paramIndex++;
     }
 
     if (endDate) {
-      const endDateObj = new Date(endDate);
-      dateFilterIncoming += ` AND ig.incoming_date <= $${paramIndex}`;
-      dateFilterOutgoing += ` AND og.outgoing_date <= $${paramIndex}`;
-      params.push(endDateObj);
+      dateFilterIncoming += ` AND ig.incoming_date <= $${paramIndex}::date`;
+      dateFilterOutgoing += ` AND og.outgoing_date <= $${paramIndex}::date`;
+      params.push(endDate);
       paramIndex++;
     }
 
