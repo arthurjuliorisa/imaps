@@ -3,7 +3,9 @@ import { resolveInswCompanyConfig } from '../config/insw-company-config';
 import { fail, type Actor, type Scope, type Control, type ReceiptDTO } from './contracts';
 import { gates } from './auth';
 import { sourceInput, type Owned } from './repository';
-import { reservedReference, sqlFold } from './namespace';
+import { sqlFold } from './namespace';
+import { statusHistoryDocumentPath } from './status-history';
+export { statusHistoryDocumentPath } from './status-history';
 export function project(o: Owned, scope: Scope, actor: Actor, active: boolean, conflict: boolean, trackingStatus?: string, businessEligible = true): ReceiptDTO {
   const c = o.control; const gate = gates(actor.company);
   const legacy = o.items.some(i => i.item_type === 'HIBE');
@@ -95,30 +97,44 @@ export async function statusBatch(db: PrismaClient, actor: Actor, scopes: Scope[
         && [...(stockTypes.get(JSON.stringify([i.item_code, i.uom])) ?? [])].every(t => t === i.item_type));
     }).map(s => `${s.id}/${s.date}`));
     const sendCandidates = send ? candidates.filter(s => businessEligible.has(`${s.id}/${s.date}`)) : [];
-    // Filter nested document strings before normalization for FI batches.
-    const trackingDocuments = '$.data[*].dokumenKegiatan[*].nomorDokKegiatan'
-      + (sendCandidates.every(s => reservedReference(s.reference)) ? ' ? (@ like_regex "[Ff][Ii]-")' : '');
+    const trackingDocuments = statusHistoryDocumentPath(sendCandidates.map(s => s.reference));
     const conflicts = sendCandidates.length ? await tx.$queryRaw<{ id: number; date: string; conflict: boolean }[]>(Prisma.sql`
       WITH p AS MATERIALIZED (
         SELECT x.*, ${sqlFold(Prisma.sql`x.reference`)} AS folded_reference
         FROM jsonb_to_recordset(${JSON.stringify(sendCandidates)}::jsonb) AS x(id int, date text, reference text)
+      ), patterns AS MATERIALIZED (
+        SELECT array_agg('%' || replace(replace(replace(folded_reference,
+          chr(92), chr(92)||chr(92)), '%', chr(92)||'%'), '_', chr(92)||'_') || '%') AS refs FROM p
       ), w_matches AS MATERIALIZED (
         SELECT ${sqlFold(Prisma.sql`w.wms_id`)} AS reference,
           ${sqlFold(Prisma.sql`w.wms_request_payload->>'wms_id'`)} AS payload_reference
-        FROM wms_transmission_logs w
+        FROM wms_transmission_logs w CROSS JOIN patterns
         WHERE (w.company_code = ${actor.company} OR w.company_code IS NULL OR w.wms_request_payload->>'company_code' = ${String(actor.company)})
-          AND (${sqlFold(Prisma.sql`w.wms_id`)} IN (SELECT folded_reference FROM p)
-            OR ${sqlFold(Prisma.sql`w.wms_request_payload->>'wms_id'`)} IN (SELECT folded_reference FROM p))
+          AND (w.wms_id COLLATE "C" ILIKE ANY(patterns.refs)
+            OR (w.wms_request_payload->>'wms_id') COLLATE "C" ILIKE ANY(patterns.refs))
+      ), q_candidates AS MATERIALIZED (
+        SELECT q.wms_reference, q.frozen_payload
+        FROM insw_queue_cycle q WHERE q.company_code = ${actor.company} AND q.operation = 'INCOMING'
+          AND (q.wms_reference IS NULL
+            OR ${sqlFold(Prisma.sql`q.wms_reference`)} IN (SELECT folded_reference FROM p)
+            OR jsonb_path_exists(q.frozen_payload, ${trackingDocuments}::jsonpath))
       ), q_refs AS MATERIALIZED (
         SELECT q.wms_reference IS NULL AS missing_reference,
           ${sqlFold(Prisma.sql`q.wms_reference`)} AS reference,
           ${sqlFold(Prisma.sql`q.frozen_payload#>>'{data,0,dokumenKegiatan,0,nomorDokKegiatan}'`)} AS payload_reference,
           ARRAY(SELECT ${sqlFold(Prisma.sql`value #>> '{}'`)}
-            FROM jsonb_path_query(q.frozen_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan') v(value)) AS payload_references
-        FROM insw_queue_cycle q WHERE q.company_code = ${actor.company} AND q.operation = 'INCOMING'
+            FROM jsonb_path_query(q.frozen_payload, ${trackingDocuments}::jsonpath) v(value)) AS payload_references
+        FROM q_candidates q
+      ), t_candidates AS MATERIALIZED (
+        SELECT t.company_code, t.transaction_id, t.transaction_type, t.wms_id, t.metadata, t.insw_request_payload
+        FROM insw_tracking_log t CROSS JOIN patterns WHERE t.company_code = ${actor.company}
+          AND (t.wms_id COLLATE "C" ILIKE ANY(patterns.refs)
+            OR (t.metadata->>'reference') COLLATE "C" ILIKE ANY(patterns.refs)
+            OR t.transaction_type IN ('incoming','capital_goods_in') AND t.transaction_id IN (SELECT id FROM p)
+            OR jsonb_path_exists(t.insw_request_payload, ${trackingDocuments}::jsonpath))
       ), t_matches AS MATERIALIZED (
         SELECT t.transaction_id, t.transaction_type, refs.*
-        FROM insw_tracking_log t CROSS JOIN LATERAL (
+        FROM t_candidates t CROSS JOIN LATERAL (
           SELECT ${sqlFold(Prisma.sql`t.wms_id`)} AS reference,
             ${sqlFold(Prisma.sql`t.metadata->>'reference'`)} AS metadata_reference,
             ARRAY(SELECT ${sqlFold(Prisma.sql`value #>> '{}'`)}

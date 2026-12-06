@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import { sqlFold, foldedReference } from '../capital-goods-incoming/namespace';
 import { fail, type Scope } from './contracts';
 import type { DB } from './repository';
+import { statusHistoryDocumentPath } from '../capital-goods-incoming/status-history';
 /** One bounded batch, only for otherwise actionable local sources. Cheap text
  * screening precedes document expansion. Not used for reference allocation. */
 export async function deliveryConflicts(db: DB, scopes: Scope[], tracking: bigint | null = null) {
@@ -9,6 +10,10 @@ export async function deliveryConflicts(db: DB, scopes: Scope[], tracking: bigin
   if (scopes.length > 100 || scopes.some(s => s.company !== scopes[0].company)) fail('BATCH_LIMIT', 400);
   const company = scopes[0].company;
   const candidates = scopes.map(s => ({ ...s, folded: foldedReference(s.reference) }));
+  // Decode only document references before serializing a historical payload.
+  // CASE guarantees the expensive compatibility screen runs only on candidates;
+  // exact normalized equality below still decides whether a conflict exists.
+  const documents = statusHistoryDocumentPath(scopes.map(s => s.reference));
   const rows = await db.$queryRaw<{ id: number; date: string }[]>(Prisma.sql`
     WITH p AS MATERIALIZED (SELECT * FROM jsonb_to_recordset(${JSON.stringify(candidates)}::jsonb)
       AS x(id int, date text, reference text, folded text)),
@@ -21,11 +26,14 @@ export async function deliveryConflicts(db: DB, scopes: Scope[], tracking: bigin
       FROM insw_tracking_log CROSS JOIN patterns WHERE company_code = ${company} AND (${tracking}::bigint IS NULL OR id <> ${tracking})
         AND (transaction_type IN ('outgoing','capital_goods_out') AND transaction_id IN (SELECT id FROM p)
           OR wms_id COLLATE "C" ILIKE ANY(patterns.refs) OR (metadata->>'reference') COLLATE "C" ILIKE ANY(patterns.refs)
-          OR insw_request_payload::text COLLATE "C" ILIKE ANY(patterns.refs))),
+          OR CASE WHEN jsonb_path_exists(insw_request_payload, ${documents}::jsonpath)
+            THEN insw_request_payload::text COLLATE "C" ILIKE ANY(patterns.refs) ELSE false END)),
     q AS MATERIALIZED (SELECT ${sqlFold(Prisma.sql`wms_reference`)} AS ref,
-      ARRAY(SELECT ${sqlFold(Prisma.sql`value #>> '{}'`)} FROM jsonb_path_query(frozen_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan') v(value)) AS refs
+      ARRAY(SELECT ${sqlFold(Prisma.sql`value #>> '{}'`)} FROM jsonb_array_elements(
+        jsonb_path_query_array(frozen_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan')) v(value)) AS refs
       FROM insw_queue_cycle CROSS JOIN patterns WHERE company_code = ${company} AND operation = 'OUTGOING'
-        AND (wms_reference COLLATE "C" ILIKE ANY(patterns.refs) OR frozen_payload::text COLLATE "C" ILIKE ANY(patterns.refs))),
+        AND (wms_reference COLLATE "C" ILIKE ANY(patterns.refs) OR CASE WHEN jsonb_path_exists(frozen_payload, ${documents}::jsonpath)
+          THEN frozen_payload::text COLLATE "C" ILIKE ANY(patterns.refs) ELSE false END)),
     w AS MATERIALIZED (SELECT ${sqlFold(Prisma.sql`wms_id`)} AS ref, ${sqlFold(Prisma.sql`wms_request_payload->>'wms_id'`)} AS payload_ref
       FROM wms_transmission_logs CROSS JOIN patterns
       WHERE (company_code = ${company} OR company_code IS NULL OR wms_request_payload->>'company_code' = ${String(company)})

@@ -8,7 +8,8 @@ import { validateReceipt, decimal, editableInput, realDate } from '../lib/capita
 import { saveManualReceipt, saveReceipts, assertEdit, equalReceipt, submitReceipt, editReceipt } from '../lib/capital-goods-incoming/lifecycle';
 import { stockKeys, recoverStock, processSavedStock, stockContinuationDeadline } from '../lib/capital-goods-incoming/stock';
 import { validateMasters, readOwned, sourceInput, headerData, type Owned } from '../lib/capital-goods-incoming/repository';
-import { project, statusBatch } from '../lib/capital-goods-incoming/status';
+import { project, statusBatch, statusHistoryDocumentPath } from '../lib/capital-goods-incoming/status';
+import { foldedReference, JS_TRIM } from '../lib/capital-goods-incoming/namespace';
 import type { Actor } from '../lib/capital-goods-incoming/contracts';
 process.env.CG_IN_CUTOVER_VERIFIED = 'guards-drained-history-acl-uat'; process.env.CG_IN_ENABLED_COMPANIES = '1310,1370,1380';
 const actor: Actor = { company: 1370, user: 'offline', grants: { canView: true, canCreate: true, canEdit: true } };
@@ -187,7 +188,7 @@ test('ordinary incoming rows stop at control ownership and company lookup', asyn
   assert.equal(reads, 2);
 });
 
-test('Send candidates still get batched live master and history checks on a mixed page', async t => {
+for (const copies of [1, 30]) test(`Send candidates retain one live history batch on a mixed page repeated ${copies} times`, async t => {
   for (const [key, value] of Object.entries({
     CG_IN_SEND_ENABLED_COMPANIES: '1370', INSW_1370_USE_TEST_MODE: 'true',
     INSW_1370_API_KEY: 'offline', INSW_1370_UNIQUE_KEY_TEST: 'offline',
@@ -207,6 +208,18 @@ test('Send candidates still get batched live master and history checks on a mixe
       if (q.sql.includes('stock_daily_snapshot')) return [];
       scans++;
       assert.equal(q.values.includes(JSON.stringify(local)), true);
+      assert.match(q.sql, /q_candidates AS MATERIALIZED/);
+      assert.match(q.sql, /FROM q_candidates q/);
+      assert.match(q.sql, /t_candidates AS MATERIALIZED/);
+      assert.match(q.sql, /patterns AS MATERIALIZED/);
+      assert.match(q.sql, /w\.wms_id COLLATE "C" ILIKE ANY\(patterns\.refs\)/);
+      assert.match(q.sql, /t\.wms_id COLLATE "C" ILIKE ANY\(patterns\.refs\)/);
+      assert.match(q.sql, /t_candidates AS MATERIALIZED \(\s*SELECT t\.company_code, t\.transaction_id/);
+      assert.match(q.sql, /FROM t_candidates t CROSS JOIN LATERAL/);
+      assert.match(q.sql, /q\.wms_reference IS NULL/);
+      assert.match(q.sql, /q\.company_code = \? AND q\.operation = 'INCOMING'/);
+      assert.match(q.sql, /t\.company_code = \?/);
+      assert.ok(q.values.includes(statusHistoryDocumentPath(local.map(s => s.reference))));
       return local.map(s => ({ id: s.id, date: s.date, conflict: s.id === 2 }));
     },
     incoming_goods: { findMany: async () => local.map(s => ({ ...o.header, id: s.id, wms_id: s.reference })) },
@@ -215,11 +228,41 @@ test('Send candidates still get batched live master and history checks on a mixe
     item_types: { findMany: async () => [{ item_type_code: 'HIBE-M' }] },
     insw_uom_mapping: { findMany: async () => [{ wms_uom: 'PCS' }] },
   };
-  const { receipts } = await statusBatch({ $transaction: async (fn: any) => fn(tx) } as never, actor, [...local, ordinary]);
+  const { receipts } = await statusBatch({ $transaction: async (fn: any, options: any) => {
+    assert.equal(options.isolationLevel, Prisma.TransactionIsolationLevel.RepeatableRead);
+    return fn(tx);
+  } } as never, actor, Array.from({ length: copies }, () => [...local, ordinary]).flat());
   assert.equal(scans, 1);
+  assert.equal(receipts.length, 3);
   assert.ok(receipts[0].owned && receipts[0].actions.send);
   assert.ok(receipts[1].owned && !receipts[1].actions.send && receipts[1].reason === 'WMS_HISTORY_RECONCILIATION_REQUIRED');
   assert.equal(receipts[2].owned, false);
+});
+
+test('decoded history screen retains exact ASCII-folded matches including legacy literals and malformed evidence', () => {
+  // Offline regex/equivalence model, not execution of PostgreSQL JSONPath.
+  const references = ['FI-1370-261202-001', 'legacy.*+?^${}()|[]\\"/%_', 'éİſ', '123', 'true'];
+  const path = statusHistoryDocumentPath(references);
+  assert.match(path, /@\.type\(\) != "string"/);
+  const regex = new RegExp(JSON.parse(path.slice(path.indexOf('like_regex ') + 11, -1)));
+  const selected = (v: unknown) => typeof v !== 'string' || regex.test(v);
+  const text = (v: unknown) => v === null ? null : typeof v === 'string' ? v : JSON.stringify(v);
+  const matches = (v: unknown, reference: string) => text(v) !== null && foldedReference(text(v)!) === foldedReference(reference);
+  const history: unknown[] = [null, 123, true, {}, ['FI-1370-261202-001'], 'unrelated', 'FI-1380-261202-001', 'FI-1370-261203-001', 'FI-1370-261202-001-extra'];
+  for (const ref of references) {
+    history.push(ref, ref.replace(/[A-Z]/g, c => c.toLowerCase()));
+    for (const space of JS_TRIM) history.push(space + ref + space);
+  }
+  for (const reference of references) {
+    assert.deepEqual(history.filter(v => selected(v) && matches(v, reference)), history.filter(v => matches(v, reference)));
+  }
+  assert.equal(selected('unrelated'), false);
+  assert.equal(selected('FI-1380-261202-001'), false);
+  assert.equal(selected('FI-1370-261203-001'), false);
+  assert.equal(selected('FI-1370-261202-001-extra'), true); // Final equality rejects substring collisions.
+  assert.equal(matches('FI-1370-261202-001-extra', references[0]), false);
+  assert.equal(selected('LEGACY-anything'), false); // Regex punctuation is literal.
+  assert.equal(statusHistoryDocumentPath([references[0], references[0]]), statusHistoryDocumentPath([references[0]]));
 });
 
 // Transaction doubles verify dispatch/rollback behavior, not PostgreSQL concurrency.
