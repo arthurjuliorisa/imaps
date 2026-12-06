@@ -1,4 +1,5 @@
 import type { outgoing_goods, outgoing_good_items } from '@prisma/client';
+import { ReceiptError } from '../capital-goods-incoming/contracts';
 import { scopeFrom as incomingScope } from '../capital-goods-incoming/contracts';
 export { fail, ReceiptError, expectedVersion } from '../capital-goods-incoming/contracts';
 export type { Actor, Scope, SendState } from '../capital-goods-incoming/contracts';
@@ -36,6 +37,7 @@ const messages: Record<string, string> = {
   ACTIVE_SEZ_REQUIRED: 'Send INSW requires an active SEZ company.',
 };
 export function errorResponse(error: unknown): Response {
+  if (error instanceof ReceiptError && error.code === 'INSUFFICIENT_STOCK' && 'detail' in error) return Response.json({ success: false, code: error.code, message: error.message, data: error.detail, errors: [{ field: 'qty', message: error.message }] }, { status: 400 });
   const e = error as { code?: string; status?: number };
   const conflict = ['P2002', 'P2034', '23505', '40001'].includes(e?.code ?? '');
   const local = error instanceof Error && 'status' in error;

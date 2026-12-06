@@ -76,3 +76,53 @@ test('visible OUT item rows share one status batch and exact tuple refresh; ordi
     assert.equal(calls.length, 2); assert.deepEqual(calls[1].body.tuples, [{ id: 7, outgoing_date: value.date, reference: value.reference }]);
   } finally { global.fetch = original; h.unmount(); }
 });
+
+function managedForm(file: string) {
+  return component(file, `app/components/customs/${file}.tsx`, {
+    dayjs: { default: require('dayjs') },
+    '@mui/material': new Proxy({}, { get: (_, key) => key === 'useTheme' ? () => ({ palette: { primary: { main: '#000' }, info: { main: '#000' } } }) : key === 'alpha' ? () => '' : key }),
+    '@mui/x-date-pickers/DatePicker': { DatePicker: 'DatePicker' },
+    '@mui/x-date-pickers/LocalizationProvider': { LocalizationProvider: 'LocalizationProvider' },
+    '@mui/x-date-pickers/AdapterDayjs': { AdapterDayjs: 'AdapterDayjs' },
+    '@/lib/utils/format': { formatQty: String },
+  });
+}
+const field = (tree: any, label: string) => nodes(tree).find(n => n.type === 'TextField' && n.props.label === label);
+
+test('managed Add allows valid input without snapshot precheck; preserves pending/double-click and authoritative stock error', async () => {
+  const h = managedForm('AddOutCapitalGoodsDialog'); const original = global.fetch; const calls: string[] = []; const command = deferred();
+  global.fetch = (async (url: any) => { calls.push(String(url)); if (String(url).includes('/master/')) return Response.json([]); assert.equal(String(url), '/api/customs/capital-goods-transactions/out'); return command.promise; }) as typeof fetch;
+  const props = { open: true, onClose() {}, onSuccess() { throw Error('insufficient must not succeed'); } };
+  const render = () => h.render(() => h.exports.AddOutCapitalGoodsDialog(props));
+  try {
+    render(); await tick();
+    nodes(render()).find(n => n.type === 'Autocomplete' && n.props.getOptionLabel).props.onChange(null, { itemCode: 'A', itemName: 'Item', itemType: 'HIBE-T', uom: 'EA' });
+    field(render(), 'Quantity').props.onChange({ target: { value: '1' } });
+    field(render(), 'Recipient Name').props.onChange({ target: { value: 'Recipient' } });
+    field(render(), 'PPKEK Number').props.onChange({ target: { value: 'PP' } });
+    nodes(render()).find(n => n.type === 'DatePicker' && n.props.label === 'Registration Date').props.onChange(require('dayjs')());
+    assert.equal(button(render(), 'Save Entry').props.disabled, false);
+    const save = button(render(), 'Save Entry').props.onClick;
+    const pending = save(); await save();
+    assert.equal(calls.filter(c => c.includes('/capital-goods-transactions/')).length, 1);
+    assert.equal(button(render(), 'Saving...').props.disabled, true);
+    const message = 'Stock tidak cukup: A (HIBE-T, EA) pada 2026-12-05. Projected balance: -1; shortfall: 1 EA.';
+    command.resolve(Response.json({ message }, { status: 400 })); await pending;
+    assert.ok(h.messages.includes(message)); assert.ok(calls.every(c => !c.includes('/stock/check')));
+  } finally { global.fetch = original; h.unmount(); }
+});
+
+test('managed Edit bypasses snapshot precheck and surfaces server first-day/UOM error', async () => {
+  const h = managedForm('EditCapitalGoodsTransactionDialog'); const original = global.fetch; const calls: string[] = [];
+  const message = 'Stock tidak cukup: M1 (HIBE-M, PCS) pada 2026-12-06. Projected balance: -5; shortfall: 5 PCS.';
+  global.fetch = (async (url: any) => { calls.push(String(url)); assert.ok(!String(url).includes('/stock/check')); return Response.json({ message }, { status: 400 }); }) as typeof fetch;
+  const props = { open: true, managed: value, transaction: { ...row, qty: 10, currency: 'IDR', amount: 1, recipientName: 'Recipient', itemCode: 'M1' }, onClose() {}, onSuccess() { throw Error('must reject'); } };
+  const render = () => h.render(() => h.exports.EditCapitalGoodsTransactionDialog(props));
+  try {
+    render(); field(render(), 'Quantity *').props.onChange({ target: { value: '15' } }); render();
+    await new Promise(resolve => setTimeout(resolve, 520));
+    assert.equal(calls.length, 0);
+    await button(render(), 'Save Changes').props.onClick();
+    assert.equal(calls.length, 1); assert.ok(h.messages.includes(message));
+  } finally { global.fetch = original; h.unmount(); }
+});

@@ -1,3 +1,4 @@
+import { planOutgoingStock, refreshOutgoingStock } from '@/lib/capital-goods-outgoing/stock';
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { checkAuth } from '@/lib/api-auth';
@@ -165,7 +166,7 @@ export async function POST(request: Request) {
     }
 
     // Check stock availability
-    const stockCheck = await checkStockAvailability(
+    const stockCheck = managed ? { available: true, currentStock: 0, shortfall: 0 } : await checkStockAvailability(
       companyCode,
       itemCode,
       itemType,
@@ -193,6 +194,7 @@ export async function POST(request: Request) {
     const result = await prisma.$transaction(async (tx) => {
       // 1. Generate WMS ID and invoice number
       const key = managed ? await assertSaveKey(tx, companyCode, body.saveKey) : undefined;
+      const stockPlan = managed ? await planOutgoingStock(tx, companyCode, [{ itemType, itemCode, itemName, uom, date, deduction: qty }]) : [];
       const wmsId = managed ? await allocateOutgoingReference(tx, companyCode, date) : generateWmsId(itemType);
       const invoiceNumber = generateInvoiceNumber();
       // Use provided outgoingEvidenceNumber or auto-generate from wmsId if not provided
@@ -237,6 +239,8 @@ export async function POST(request: Request) {
 
       if (actor && key) await registerOutgoing(tx, actor, { company: companyCode, id: outgoingGood.id, date: date.toISOString().slice(0, 10), reference: wmsId }, key);
 
+      if (managed) await refreshOutgoingStock(tx, companyCode, stockPlan);
+
       // Return transaction details
       return {
         wmsId,
@@ -257,7 +261,7 @@ export async function POST(request: Request) {
     });
 
     // Execute direct snapshot recalculation (outside transaction, non-blocking)
-    (async () => {
+    if (!managed) (async () => {
       try {
         await prisma.$executeRawUnsafe(
           'SELECT upsert_item_stock_snapshot($1::int, $2::varchar, $3::varchar, $4::varchar, $5::varchar, $6::date)',

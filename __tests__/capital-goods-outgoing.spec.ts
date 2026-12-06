@@ -12,6 +12,7 @@ import { statusBatch } from '../lib/capital-goods-outgoing/status';
 import * as repository from '../lib/capital-goods-outgoing/repository';
 import * as contracts from '../lib/capital-goods-outgoing/contracts';
 import * as reference from '../lib/capital-goods-outgoing/reference';
+import * as stock from '../lib/capital-goods-outgoing/stock';
 import { INSWIntegrationService } from '../lib/services/insw-integration.service';
 import { sha256 } from '../lib/capital-goods-incoming/send';
 import { logResendEligibility } from '../lib/insw-log-actions';
@@ -192,17 +193,51 @@ test('mixed Logs screening skips success and queue-linked OUT and never performs
   assert.equal(reads, 1); assert.equal(histories, 0);
 });
 
+type SourceDay = { code?: string; uom?: string; day: string; net?: string; reset?: string; snapshot?: boolean };
+function offlineStock() {
+  const fixture = { history: [] as SourceDay[], defaultOpening: '1000', failRefresh: false,
+    queries: [] as { sql: string; input: any[] }[], query: async (q: Prisma.Sql): Promise<any[]> => {
+      const input = JSON.parse(q.values[0] as string); fixture.queries.push({ sql: q.sql, input });
+      if (q.sql.includes('SELECT count(*)::int AS refreshed')) return [{ refreshed: input.length }];
+      assert.match(q.sql, /WITH requested/);
+      const rows: any[] = [];
+      for (const r of input) {
+        const history = fixture.history.filter(h => (!h.code || h.code === r.item_code) && (!h.uom || h.uom === r.uom));
+        const next = history.filter(h => h.reset !== undefined && h.day > r.last_day).map(h => h.day).sort()[0];
+        const days = [...new Set([...history.map(h => h.day), ...r.days])].filter(d => !next || d < next).sort();
+        let balance = new Prisma.Decimal(fixture.defaultOpening);
+        for (const day of days) {
+          const events = history.filter(h => h.day === day);
+          const reset = events.find(h => h.reset !== undefined)?.reset;
+          if (reset !== undefined) balance = new Prisma.Decimal(reset);
+          const net = events.reduce((n, h) => n.plus(h.net ?? 0), new Prisma.Decimal(0));
+          if (day >= r.first_day) rows.push({ identity: r.identity, day, opening: balance.toString(), reset: reset ?? null, net: net.toString() });
+          balance = balance.plus(net);
+        }
+      }
+      return rows.sort((a, b) => a.day.localeCompare(b.day) || a.identity - b.identity);
+    } };
+  return fixture;
+}
 function saveHarness() {
-  const state = { headers: [] as any[], items: [] as any[], keys: [] as string[], snapshots: 0, providers: 0 };
+  const state = { headers: [] as any[], items: [] as any[], keys: [] as string[], snapshots: 0, providers: 0, refreshed: [] as any[] };
+  const stockFixture = offlineStock();
   let collision = false; let maximum: string | undefined;
   const tx: any = {
     $queryRaw: async (q: any, ...v: any[]) => {
       const sql = Array.isArray(q) ? q.join('') : q.sql;
+      if (sql.includes('WITH requested') || sql.includes('SELECT count(*)::int AS refreshed')) return stockFixture.query(q);
       if (sql.includes('SELECT save_key')) return state.keys.includes(v[1]) ? [{ save_key: v[1] }] : [];
       if (sql.includes('AS maximum')) return [{ maximum: maximum ?? String(state.headers.length) }];
       throw Error(`Unexpected save query ${sql}`);
     },
-    $executeRaw: async (_q: any, ...v: any[]) => { if (state.keys.includes(v[4])) throw Object.assign(Error('duplicate key'), { code: 'P2002' }); state.keys.push(v[4]); return 1; },
+    $executeRaw: async (_q: any, ...v: any[]) => {
+      if ((_q.sql ?? '').includes('UPDATE stock_daily_snapshot')) {
+        const plan = JSON.parse(_q.values[0]);
+        if (stockFixture.failRefresh) throw Error('synthetic calculation failure');
+        state.snapshots += plan.length; state.refreshed.push(...plan); return plan.length;
+      }
+      if (state.keys.includes(v[4])) throw Object.assign(Error('duplicate key'), { code: 'P2002' }); state.keys.push(v[4]); return 1; },
     outgoing_goods: { create: async ({ data }: any) => {
       if (collision || state.headers.some(h => h.wms_id === data.wms_id)) throw Object.assign(Error('duplicate reference'), { code: 'P2002' });
       const h = { id: state.headers.length + 1, ...data }; state.headers.push(h); return h;
@@ -214,7 +249,7 @@ function saveHarness() {
     $transaction: (fn: any, options: any) => {
       assert.equal(options.isolationLevel, 'Serializable');
       const run = tail.then(async () => {
-        const before = { headers: [...state.headers], items: [...state.items], keys: [...state.keys] };
+        const before = { headers: [...state.headers], items: [...state.items], keys: [...state.keys], snapshots: state.snapshots, refreshed: [...state.refreshed] };
         try { return await fn(tx); } catch (e) { Object.assign(state, before); throw e; }
       }); tail = run.catch(() => undefined); return run;
     },
@@ -229,10 +264,11 @@ function saveHarness() {
     '@/lib/log-activity': { logActivity: async () => undefined },
     '@/lib/utils/stock-checker': { checkStockAvailability: async () => ({ available: true }), checkBatchStockAvailability: async () => ({ allAvailable: true }), acquireStockIdentityLocks: async () => undefined },
     '@/lib/capital-goods-outgoing/contracts': { ...contracts, authorize: async () => actor },
+    '@/lib/capital-goods-outgoing/stock': stock,
     '@/lib/capital-goods-outgoing/repository': repository, '@/lib/capital-goods-outgoing/reference': reference,
     '@/lib/services/insw-service.factory': { createInswIntegrationService: () => ({ convertCapitalGoodsOutToINSWByWmsIds: async () => ({}), postPengeluaran: async () => { state.providers++; return { status: true }; } }) },
   };
-  return { state, tx, db, imports, collision: () => { collision = true; }, maximum: (v: string) => { maximum = v; } };
+  return { state, tx, db, imports, stockFixture, collision: () => { collision = true; }, maximum: (v: string) => { maximum = v; } };
 }
 const manualInput = (key = saveKey) => ({ workflow: repository.localWorkflow, saveKey: key, date: scope.date, itemType: 'HIBE-M', itemCode: 'MACHINE', itemName: 'Machine',
   uom: 'PCS', qty: 1, currency: 'IDR', amount: 5, recipientName: 'Recipient', outgoingEvidenceNumber: 'USER-EVIDENCE' });
@@ -291,8 +327,17 @@ test('managed edit selects exact child, preserves the immutable reference, and e
   f.tx.outgoing_good_items.update = async (args: any) => { updates.push(args); return f.items[1]; };
   f.db.$executeRawUnsafe = async () => 1;
   const checked: number[] = [];
+  const stockFixture = offlineStock();
+  const query = f.tx.$queryRaw;
+  f.tx.$queryRaw = async (q: any, ...args: any[]) => {
+    if ((q.sql ?? '').includes('WITH requested') || (q.sql ?? '').includes('SELECT count(*)::int AS refreshed')) return stockFixture.query(q);
+    return query(q, ...args);
+  };
+  const execute = f.tx.$executeRaw;
+  f.tx.$executeRaw = async (q: any, ...args: any[]) => (q.sql ?? '').includes('UPDATE stock_daily_snapshot') ? JSON.parse(q.values[0]).length : execute(q, ...args);
   const route = loadRoute('app/api/customs/capital-goods-transactions/[id]/route.ts', {
     '@/lib/capital-goods-outgoing/contracts': { ...contracts, authorize: async () => actor },
+    '@/lib/capital-goods-outgoing/stock': stock,
     '@/lib/capital-goods-outgoing/lifecycle': await import('../lib/capital-goods-outgoing/lifecycle'),
     'next/server': { NextResponse }, '@/lib/prisma': { prisma: f.db }, '@prisma/client': { Prisma },
     '@/lib/api-auth': { checkAuth: async () => ({ authenticated: true, session: { user: {} } }) },
@@ -303,7 +348,7 @@ test('managed edit selects exact child, preserves the immutable reference, and e
   });
   const body = { outgoing_date: scope.date, reference: scope.reference, version: 1, itemId: 2, qty: 3.125, currency: 'IDR', amount: 5, recipientName: 'Recipient', documentType: 'BC27' };
   const put = (value: any) => route.PUT(new Request('https://offline.invalid/api/customs/capital-goods-transactions/OUT-7-MACHINE-2-1', { method: 'PUT', body: JSON.stringify(value) }), { params: Promise.resolve({ id: 'OUT-7-MACHINE-2-1' }) });
-  assert.equal((await put(body)).status, 200); assert.equal(checked[0], 1); assert.equal(updates[1].where.id, 2); assert.equal('wms_id' in updates[0].data, false);
+  assert.equal((await put(body)).status, 200); assert.equal(checked.length, 0); assert.equal(stockFixture.queries[0].input[0].item_code, 'MACHINE-2'); assert.equal(updates[1].where.id, 2); assert.equal('wms_id' in updates[0].data, false);
   const before = updates.length; f.control.lock_kind = 'SEZ'; f.control.send_state = 'SUCCESS';
   assert.equal((await put(body)).status, 409); assert.equal(updates.length, before);
   const deleted = await route.DELETE(new Request('https://offline.invalid/api/customs/capital-goods-transactions/OUT-7-MACHINE-2-1', { method: 'DELETE', body: JSON.stringify(body) }), { params: Promise.resolve({ id: 'OUT-7-MACHINE-2-1' }) });
@@ -377,3 +422,189 @@ test('mixed IN/OUT/ordinary Logs uses one OUT history batch and constant reads a
   assert.equal((await outgoingResendEvidence(f.db, 1370, [parent.id])).size, 0);
   assert.equal(f.queries.includes('headers'), false); assert.equal(f.queries.some(q => q.includes('WITH p AS MATERIALIZED')), false);
 }));
+
+// Production handlers + real managed stock helper; SQL rows and commit/rollback
+// are synthetic doubles. They neither execute PostgreSQL nor contact providers.
+async function managedSaveHarness() {
+  const h = saveHarness();
+  h.imports.zod = await import('zod');
+  h.stockFixture.defaultOpening = '0';
+  const route = loadRoute('app/api/customs/capital-goods-transactions/out/route.ts', h.imports);
+  return { ...h, save: (qty: number, date = '2026-12-04', key = saveKey) => route.POST(manualRequest({ ...manualInput(key), qty, date })) };
+}
+const unchanged = (h: ReturnType<typeof saveHarness>) => ({ headers: h.state.headers.length, items: h.state.items.length, keys: h.state.keys.length, snapshots: h.state.snapshots });
+
+test('S01 same-day sufficient Save commits source/control/stock; insufficient has no effects and exact error', async () => {
+  for (const qty of [3, 6]) {
+    const h = await managedSaveHarness(); h.stockFixture.history = [{ day: '2026-12-04', net: '5' }];
+    const response = await h.save(qty); const body = await response.json();
+    assert.equal(response.status, qty === 3 ? 201 : 400);
+    if (qty === 3) { assert.deepEqual(unchanged(h), { headers: 1, items: 1, keys: 1, snapshots: 1 }); assert.equal(h.state.refreshed[0].closing, '2');
+      h.stockFixture.history = [{ day: '2026-12-04', net: '0' }];
+      assert.equal((await h.save(qty)).status, 409); // Idempotency precedes availability even after stock was consumed.
+      assert.deepEqual(unchanged(h), { headers: 1, items: 1, keys: 1, snapshots: 1 });
+    }
+    else { assert.deepEqual(unchanged(h), { headers: 0, items: 0, keys: 0, snapshots: 0 }); assert.deepEqual(body.data, { itemCode: 'MACHINE', itemType: 'HIBE-M', uom: 'PCS', date: '2026-12-04', projectedBalance: '-1', shortfall: '1' }); }
+  }
+});
+
+test('S02 synthetic Case A: stale Dec 5 snapshot cannot mask forward negative closing', async () => {
+  const h = await managedSaveHarness();
+  h.stockFixture.history = [{ day: '2026-12-04', net: '1' }, { day: '2026-12-05', net: '-1', snapshot: true }];
+  const response = await h.save(1); const body = await response.json();
+  assert.equal(response.status, 400); assert.equal(body.data.date, '2026-12-05'); assert.equal(body.data.projectedBalance, '-1');
+  assert.deepEqual(unchanged(h), { headers: 0, items: 0, keys: 0, snapshots: 0 });
+  assert.doesNotMatch(h.stockFixture.queries[0].sql, /SELECT closing_balance|Math.max|generate_series/);
+});
+
+test('S03/S06 sufficient backdate refreshes missing movement day and downstream snapshot; LPJ latest closing 2', async () => {
+  const h = await managedSaveHarness();
+  h.stockFixture.history = [{ day: '2026-12-04', net: '10' }, { day: '2026-12-05', net: '-5' }, { day: '2026-12-06', snapshot: true }];
+  assert.equal((await h.save(3)).status, 201);
+  assert.deepEqual(h.state.refreshed.map(p => [p.day, p.opening, p.closing]), [['2026-12-04', '0', '7'], ['2026-12-05', '7', '2'], ['2026-12-06', '2', '2']]);
+  assert.equal(h.state.refreshed.at(-1).closing, '2'); // Existing LPJ latest-ending selection, modeled only.
+});
+
+test('S03 later replenishment cannot excuse an earlier negative; next baseline excludes unrelated deficit', async () => {
+  const h = await managedSaveHarness();
+  h.stockFixture.history = [{ day: '2026-12-04', net: '10' }, { day: '2026-12-05', net: '-9' }, { day: '2026-12-06', net: '20' }];
+  const bad = await h.save(3); assert.equal(bad.status, 400); assert.equal((await bad.json()).data.date, '2026-12-05');
+  h.stockFixture.history = [{ day: '2026-12-03', net: '10' }, { day: '2026-12-05', reset: '0', net: '-100' }];
+  assert.equal((await h.save(3)).status, 201); assert.deepEqual(h.state.refreshed.map(p => p.day), ['2026-12-04']);
+  assert.equal(h.state.refreshed[0].opening, '10');
+});
+
+test('S03 exact UOM and fractional signed balance preserve precision; resets inside multi-date changes clear earlier impact', async () => {
+  const f = offlineStock(); f.defaultOpening = '0';
+  f.history = [{ day: '2026-12-04', net: '0.3', uom: 'EA' }, { day: '2026-12-04', net: '100', uom: 'BOX' }, { day: '2026-12-05', reset: '1', uom: 'EA' }];
+  const c = { itemType: 'HIBE-T', itemCode: 'A', itemName: 'A', uom: 'EA', date: new Date('2026-12-04'), deduction: '0.1' };
+  const plan = await stock.planOutgoingStock({ $queryRaw: f.query } as never, 1370, [c, { ...c, date: new Date('2026-12-05'), deduction: '0.8' }]);
+  assert.deepEqual(plan.map(p => [p.opening, p.closing]), [['0', '0.2'], ['1', '0.2']]);
+  await assert.rejects(stock.planOutgoingStock({ $queryRaw: f.query } as never, 1370, [{ ...c, deduction: '0.4' }]), stock.OutStockError);
+});
+
+async function managedEditHarness(persisted = '10') {
+  const f = fixture(); f.items[1].qty = new Prisma.Decimal(persisted);
+  const history = offlineStock(); history.defaultOpening = '0';
+  const state = { writes: 0, refresh: [] as any[] };
+  f.db.outgoing_goods.findFirst = async () => ({ ...f.header, items: f.items.map(i => ({ ...i, qty: new Prisma.Decimal(10) })) }); // Deliberately stale outer read.
+  const query = f.tx.$queryRaw;
+  f.tx.$queryRaw = async (q: any, ...args: any[]) => {
+    if ((q.sql ?? '').includes('capital_goods_outgoing_controls') && q.values.includes('2026-12-04')) return [];
+    return (q.sql ?? '').includes('WITH requested') || (q.sql ?? '').includes('SELECT count(*)::int AS refreshed') ? history.query(q) : query(q, ...args);
+  };
+  f.tx.$executeRaw = async (q: any) => {
+    if ((q.sql ?? '').includes('UPDATE stock_daily_snapshot')) {
+      if (history.failRefresh) throw Error('synthetic refresh failure');
+      const plan = JSON.parse(q.values[0]); state.refresh.push(...plan); return plan.length;
+    }
+    if ((Array.isArray(q) ? q.join('') : q.sql ?? '').includes('SET version = version + 1')) f.control.version++;
+    return 1;
+  };
+  f.tx.outgoing_goods.update = async () => { state.writes++; return f.header; };
+  f.tx.outgoing_good_items.update = async ({ where, data }: any) => { assert.equal(where.id, 2); state.writes++; f.items[1].qty = data.qty; return f.items[1]; };
+  f.db.$transaction = async (fn: any) => {
+    const before = { qty: f.items[1].qty, version: f.control.version, writes: state.writes, refresh: [...state.refresh] };
+    try { return await fn(f.tx); } catch (e) { f.items[1].qty = before.qty; f.control.version = before.version; state.writes = before.writes; state.refresh = before.refresh; throw e; }
+  };
+  const route = loadRoute('app/api/customs/capital-goods-transactions/[id]/route.ts', {
+    '@/lib/capital-goods-outgoing/stock': stock, '@/lib/capital-goods-outgoing/contracts': { ...contracts, authorize: async () => actor },
+    '@/lib/capital-goods-outgoing/lifecycle': await import('../lib/capital-goods-outgoing/lifecycle'),
+    'next/server': { NextResponse }, '@/lib/prisma': { prisma: f.db }, '@prisma/client': { Prisma },
+    '@/lib/api-auth': { checkAuth: async () => ({ authenticated: true, session: { user: {} } }) },
+    '@/lib/company-validation': { validateCompanyCode: () => ({ success: true, companyCode: 1370 }) },
+    '@/lib/log-activity': { logActivity: async () => undefined },
+    '@/lib/utils/stock-checker': { checkStockAvailability: async () => { throw Error('managed must not use legacy snapshot check'); } },
+    '@/lib/validators/constants/customs-document-types': { OUTGOING_CUSTOMS_TYPES: ['BC27'] },
+  });
+  return { f, history, state, put: (qty: number, overrides = {}) => route.PUT(new Request('https://offline.invalid/edit', { method: 'PUT', body: JSON.stringify({ outgoing_date: scope.date, reference: scope.reference, version: 1, itemId: 2, qty, amount: 5, currency: 'IDR', ...overrides }) }), { params: Promise.resolve({ id: 'OUT-7-MACHINE-2-1' }) }) };
+}
+
+test('S04 Edit 10 to 15 applies only delta 5; zero residual rejects atomically', async () => {
+  for (const residual of [0, 5]) {
+    const h = await managedEditHarness(); h.history.history = [{ day: scope.date, net: String(residual) }];
+    const r = await h.put(15); assert.equal(r.status, residual === 5 ? 200 : 400);
+    assert.equal(h.f.items[1].qty.toString(), residual === 5 ? '15' : '10');
+    assert.equal(h.f.control.version, residual === 5 ? 2 : 1);
+    assert.equal(h.state.refresh.length, residual === 5 ? 1 : 0);
+    if (residual === 5) assert.equal(h.state.refresh[0].closing, '0');
+  }
+});
+
+test('S04 persisted child wins over stale pre-read; stale tuple/version/child cannot bypass checks', async () => {
+  const h = await managedEditHarness('12'); h.history.history = [{ day: scope.date, net: '3' }];
+  assert.equal((await h.put(15)).status, 200); assert.equal(h.state.refresh[0].closing, '0'); // Delta 3, not stale delta 5.
+  assert.equal((await h.put(15)).status, 409); assert.equal(h.state.writes, 2);
+  const missing = await managedEditHarness(); missing.f.tx.$queryRaw = async () => [];
+  assert.equal((await missing.put(15)).status, 409); assert.equal(missing.state.writes, 0);
+  for (const overrides of [{ itemId: 99 }, { reference: 'wrong' }, { outgoing_date: '2026-12-04' }]) {
+    const other = await managedEditHarness(); assert.notEqual((await other.put(15, overrides)).status, 200); assert.equal(other.state.writes, 0);
+  }
+});
+
+test('S04/S06 decrease keeps existing deficit behavior; unchanged makes no stock query or refresh', async () => {
+  for (const qty of [9, 10]) {
+    const h = await managedEditHarness(); h.history.history = [{ day: scope.date, net: '-20' }, { day: '2026-12-06', snapshot: true }];
+    assert.equal((await h.put(qty)).status, 200);
+    if (qty === 9) assert.deepEqual(h.state.refresh.map(p => p.closing), ['-19', '-19']);
+    else { assert.equal(h.history.queries.length, 0); assert.equal(h.state.refresh.length, 0); }
+  }
+});
+
+async function managedImportHarness(items: any[], docDate = '2026-12-04') {
+  const h = saveHarness(); h.stockFixture.defaultOpening = '0';
+  const workbook: any = { docType: '27', ppkekNumber: 'PP', docNumber: 'OFFLINE', docDate, regDate: docDate, currency: 'IDR', recipientName: 'Recipient', items };
+  Object.assign(h.imports, { zod: await import('zod'), '@/lib/ceisa40ExcelParser': { parseCeisa40Excel: async () => workbook, validateParsedData: () => [] }, '@/lib/scrap-validation': await import('../lib/scrap-validation'), '@/lib/scrap-document-number': await import('../lib/scrap-document-number') });
+  const route = loadRoute('app/api/customs/import-ceisa-excel/route.ts', h.imports);
+  const values: any = { transactionType: 'CAPITAL_GOODS', direction: 'OUT', itemType: 'HIBE-M', workflow: repository.localWorkflow, saveKey, file: { name: 'synthetic.xlsx', arrayBuffer: async () => new ArrayBuffer(1) } };
+  return { ...h, run: () => route.POST({ formData: async () => ({ get: (key: string) => values[key] ?? null }) }) };
+}
+const importLine = (quantity: number, unit = 'EA', itemCode = 'A') => ({ quantity, unit, itemCode, itemName: 'Item', valueAmount: 1, incomingPpkekNumbers: [] });
+
+test('S05 repeated CEISA identities aggregate while multiple UOMs remain isolated', async () => {
+  for (const ea of [6, 4]) {
+    const h = await managedImportHarness([importLine(2), importLine(3), importLine(1, 'BOX')]);
+    h.stockFixture.history = [{ day: '2026-12-04', net: String(ea), uom: 'EA' }, { day: '2026-12-04', net: '2', uom: 'BOX' }];
+    const r = await h.run(); assert.equal(r.status, ea === 6 ? 201 : 400);
+    if (ea === 6) { assert.equal(h.state.items.length, 3); assert.equal(h.state.headers.length, 1); assert.deepEqual(h.state.refreshed.map(p => [p.uom, p.closing]), [['EA', '1'], ['BOX', '1']]); }
+    else assert.deepEqual(unchanged(h), { headers: 0, items: 0, keys: 0, snapshots: 0 });
+    assert.equal(h.stockFixture.queries[0].input.length, 2);
+  }
+});
+
+test('S06 calculation failure rolls back Save, changed Edit, and all import lines/control', async () => {
+  const save = await managedSaveHarness(); save.stockFixture.defaultOpening = '100'; save.stockFixture.failRefresh = true;
+  assert.equal((await save.save(1)).status, 500); assert.deepEqual(unchanged(save), { headers: 0, items: 0, keys: 0, snapshots: 0 });
+  const edit = await managedEditHarness(); edit.history.defaultOpening = '100'; edit.history.failRefresh = true;
+  assert.equal((await edit.put(15)).status, 500); assert.equal(edit.f.items[1].qty.toString(), '10'); assert.equal(edit.f.control.version, 1); assert.equal(edit.state.writes, 0);
+  const imp = await managedImportHarness([importLine(1), importLine(2, 'BOX')]); imp.stockFixture.defaultOpening = '100'; imp.stockFixture.failRefresh = true;
+  assert.equal((await imp.run()).status, 500); assert.deepEqual(unchanged(imp), { headers: 0, items: 0, keys: 0, snapshots: 0 });
+  await assert.rejects(stock.refreshOutgoingStock({ $queryRaw: async () => [{ refreshed: 1 }], $executeRaw: async () => 0 } as never, 1370,
+    [{ itemType: 'HIBE-T', itemCode: 'A', itemName: 'A', uom: 'EA', day: '2026-12-04', deduction: '1', opening: '2', closing: '1', net: '-1' }]), /mismatch/);
+});
+
+test('S08 200 repeated import lines/two identities and years of backdate use one source and two refresh statements', async () => {
+  const h = await managedImportHarness(Array.from({ length: 200 }, (_, i) => importLine(1, i % 2 ? 'EA' : 'BOX')), '2020-01-01');
+  h.stockFixture.history = [{ day: '2020-01-01', net: '200' }, { day: '2026-12-05', net: '-50' }, { day: '2026-12-06', snapshot: true }];
+  assert.equal((await h.run()).status, 201);
+  assert.equal(h.stockFixture.queries.length, 2); // Source and upsert batch; update is the third stock statement.
+  assert.equal(h.stockFixture.queries[0].input.length, 2);
+  assert.equal(h.stockFixture.queries[1].input.length, 6); // Three event dates per identity, no calendar-day loop.
+  assert.equal(h.state.items.length, 200); assert.equal(h.state.snapshots, 6);
+  const sql = h.stockFixture.queries[0].sql;
+  for (const table of ['incoming_good_items', 'outgoing_good_items', 'material_usage_items', 'production_output_items', 'adjustment_items', 'beginning_balances', 'stock_daily_snapshot']) assert.ok(sql.includes(table));
+  assert.match(sql, /sum\(net\)/); assert.match(sql, /balance_date > r.last_day/); assert.match(sql, /snapshot_date < r.end_day/);
+  assert.doesNotMatch(sql, /generate_series|SELECT closing_balance/);
+});
+
+
+test('S07 missing stock evidence fails closed without fallback; zero change needs no database', async () => {
+  const c = { itemType: 'HIBE-T', itemCode: 'A', itemName: 'Item', uom: 'EA', date: new Date('2026-12-04'), deduction: '1' };
+  let reads = 0;
+  const db = { $queryRaw: async () => { reads++; return []; } } as never;
+  await assert.rejects(stock.planOutgoingStock(db, 1370, [c]), /history unavailable/);
+  assert.equal(reads, 1);
+  assert.deepEqual(await stock.planOutgoingStock({} as never, 1370, [{ ...c, deduction: '0' }]), []);
+  await assert.rejects(stock.planOutgoingStock(db, 1370, [{ ...c, uom: '' }]), /identity/);
+  assert.equal(reads, 1);
+});

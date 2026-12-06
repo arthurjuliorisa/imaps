@@ -1,3 +1,4 @@
+import { planOutgoingStock, refreshOutgoingStock } from '@/lib/capital-goods-outgoing/stock';
 import { authorize, errorResponse, ReceiptError, fail, scopeFrom, type Control } from '@/lib/capital-goods-outgoing/contracts';
 import { mutationControl, bumpVersion } from '@/lib/capital-goods-outgoing/lifecycle';
 import { NextResponse } from 'next/server';
@@ -20,6 +21,7 @@ export async function PUT(
   request: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  let managed = false;
   try {
     const authCheck = await checkAuth();
     if (!authCheck.authenticated) {
@@ -117,15 +119,17 @@ export async function PUT(
     }
 
     const [control] = await prisma.$queryRaw<Control[]>`SELECT * FROM capital_goods_outgoing_controls WHERE company_code = ${companyCode} AND outgoing_good_id = ${actualId}`;
+    managed = Boolean(control);
     const actor = control ? await authorize(request, 'edit') : undefined;
     if (control && (control.lock_kind || control.send_state !== 'NONE' || control.version !== body.version)) fail('EDIT_NOT_ALLOWED');
-    const existingItem = control ? transaction.items.find(item => item.id === body.itemId) : transaction.items[0];
-    if (!existingItem) fail('EXACT_CHILD_REQUIRED', 400);
-    const qtyDifference = qty - Number(existingItem.qty);
+    const selectedItem = control ? transaction.items.find(item => item.id === body.itemId) : transaction.items[0];
+    if (!selectedItem) fail('EXACT_CHILD_REQUIRED', 400);
+    let existingItem = selectedItem;
+    let qtyDifference = control ? 0 : qty - Number(existingItem.qty);
 
     // Early validation: Check stock availability with detailed information
     let stockCheckResult = null;
-    if (qtyDifference > 0) {
+    if (!control && qtyDifference > 0) {
       stockCheckResult = await checkStockAvailability(
         companyCode,
         existingItem.item_code,
@@ -160,7 +164,7 @@ export async function PUT(
           { status: 400 }
         );
       }
-    } else if (qtyDifference < 0) {
+    } else if (!control && qtyDifference < 0) {
       // When qty is decreased, provide info about stock release
       stockCheckResult = await checkStockAvailability(
         companyCode,
@@ -169,7 +173,7 @@ export async function PUT(
         Math.abs(qtyDifference),
         transaction.outgoing_date
       );
-    } else {
+    } else if (!control) {
       // When qty is not changed, still fetch current stock info
       stockCheckResult = await checkStockAvailability(
         companyCode,
@@ -180,15 +184,30 @@ export async function PUT(
       );
     }
 
+    let managedDelta: Prisma.Decimal | undefined;
     // Execute update with snapshot recalculation
     const snapshotItems: Array<{ itemType: string; itemCode: string; itemName: string; uom: string; date: Date }> = [];
     
     const result = await prisma.$transaction(async (tx) => {
       const owned = await mutationControl(tx, companyCode, actualId, body, actor);
+      if (managed && !owned) fail('OWNERSHIP_LINKAGE_MISMATCH');
       if (owned) {
-        if (!owned.items.some(i => i.id === existingItem.id)) fail('EXACT_CHILD_REQUIRED', 400);
+        const persisted = owned.items.find(i => i.id === body.itemId);
+        if (!persisted) fail('EXACT_CHILD_REQUIRED', 400);
+        existingItem = persisted;
+        managedDelta = new Prisma.Decimal(qty).minus(persisted.qty);
+        qtyDifference = managedDelta.toNumber();
         await bumpVersion(tx, scopeFrom(companyCode, String(actualId), body), owned.control.version, actor!.user);
       }
+      const stockPlan = owned && qtyDifference !== 0 ? await planOutgoingStock(tx, companyCode, [{
+        itemType: existingItem.item_type, itemCode: existingItem.item_code, itemName: existingItem.item_name,
+        uom: existingItem.uom, date: owned.header.outgoing_date, deduction: managedDelta!,
+      }]) : [];
+      if (owned && stockPlan.length) stockCheckResult = {
+        itemCode: existingItem.item_code, itemType: existingItem.item_type, uom: existingItem.uom,
+        currentStock: new Prisma.Decimal(stockPlan[0].closing).plus(managedDelta!).toNumber(),
+        qtyRequested: qtyDifference, available: true,
+      };
       // Update the outgoing good
       // Note: outgoing_date is part of compound key and should not be updated
       await tx.outgoing_goods.update({
@@ -214,7 +233,7 @@ export async function PUT(
       });
 
       // Collect snapshot item for direct calculation
-      snapshotItems.push({
+      if (!owned) snapshotItems.push({
         itemType: existingItem.item_type,
         itemCode: existingItem.item_code,
         itemName: existingItem.item_name,
@@ -222,6 +241,7 @@ export async function PUT(
         date: transaction.outgoing_date,
       });
 
+      if (owned) await refreshOutgoingStock(tx, companyCode, stockPlan);
       return { date: transaction.outgoing_date };
     }, {
       isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
@@ -299,7 +319,7 @@ export async function PUT(
       },
     });
   } catch (error) {
-    if (error instanceof ReceiptError) return errorResponse(error);
+    if (error instanceof ReceiptError || managed && ['P2034', 'P2002'].includes((error as { code?: string }).code ?? '')) return errorResponse(error);
     console.error('[API Error] Failed to update capital goods transaction:', error);
     return NextResponse.json(
       { message: 'Error updating transaction', error: error instanceof Error ? error.message : String(error) },

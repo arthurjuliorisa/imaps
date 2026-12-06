@@ -24,7 +24,6 @@ import { AdapterDayjs } from '@mui/x-date-pickers/AdapterDayjs';
 import dayjs, { Dayjs } from 'dayjs';
 import { Save, Close } from '@mui/icons-material';
 import { useToast } from '@/app/components/ToastProvider';
-import { formatQty } from '@/lib/utils/format';
 
 interface CapitalGoodsItem {
   id: number;
@@ -94,13 +93,6 @@ export function AddOutCapitalGoodsDialog({
   });
 
   const [errors, setErrors] = useState<Partial<Record<keyof FormData, string>>>({});
-  const [stockCheckResult, setStockCheckResult] = useState<{
-    currentStock: number;
-    available: boolean;
-    shortfall?: number;
-  } | null>(null);
-  const [checkingStock, setCheckingStock] = useState(false);
-
   const saveKey = useRef('');
   const submitting = useRef(false);
 
@@ -135,99 +127,6 @@ export function AddOutCapitalGoodsDialog({
       setLoadingCapitalGoodsItems(false);
     }
   };
-
-  /**
-   * Pre-check stock availability when qty or date changes
-   */
-  const checkStockAvailability = async () => {
-    // Only check if we have required data
-    if (!formData.itemCode || !formData.itemType || !formData.qty || !formData.date) {
-      setStockCheckResult(null);
-      return;
-    }
-
-    setCheckingStock(true);
-    try {
-      // Format date correctly: use local date components to avoid timezone issues
-      const dateObj = formData.date.toDate(); // Convert dayjs to JS Date
-      const year = dateObj.getFullYear();
-      const month = String(dateObj.getMonth() + 1).padStart(2, '0');
-      const day = String(dateObj.getDate()).padStart(2, '0');
-      const dateStr = `${year}-${month}-${day}`;
-
-      const response = await fetch('/api/customs/stock/check', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          items: [
-            {
-              itemCode: formData.itemCode,
-              itemType: formData.itemType,
-              qtyRequested: formData.qty,
-            },
-          ],
-          date: dateStr,
-        }),
-      });
-
-      if (response.ok) {
-        const result = await response.json();
-        const itemResult = result.results[0];
-        setStockCheckResult({
-          currentStock: itemResult.currentStock,
-          available: itemResult.available,
-          shortfall: itemResult.shortfall,
-        });
-      } else {
-        let errorData: any = null;
-        const statusCode = response.status;
-        const statusText = response.statusText;
-        
-        try {
-          errorData = await response.json();
-        } catch (e) {
-          // Response body is not JSON, try getting text
-          try {
-            errorData = await response.text();
-          } catch (e2) {
-            errorData = null;
-          }
-        }
-        
-        const errorMsg = errorData?.message || errorData?.error || statusText || 'Failed to check stock';
-        
-        console.error(`[Stock Check] API Error (${statusCode} ${statusText}):`, errorMsg, {
-          status: statusCode,
-          statusText: statusText,
-          data: errorData,
-        });
-        
-        toast.error(`Stock check failed: ${errorMsg}`);
-        setStockCheckResult(null);
-      }
-    } catch (error) {
-      console.error('[Stock Check] Exception:', error instanceof Error ? error.message : String(error));
-      const errorMessage = error instanceof Error ? error.message : 'Failed to check stock availability';
-      toast.error(errorMessage);
-      setStockCheckResult(null);
-    } finally {
-      setCheckingStock(false);
-    }
-  };
-
-  /**
-   * Trigger stock check when qty, date, or item changes
-   * Add delay to avoid too many requests while user is typing
-   */
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      checkStockAvailability();
-    }, 500); // 500ms delay after user stops typing
-
-    return () => clearTimeout(timer);
-  }, [formData.itemCode, formData.itemType, formData.qty, formData.date?.format('YYYY-MM-DD')]);
 
   const validateForm = (): boolean => {
     const newErrors: Partial<Record<keyof FormData, string>> = {};
@@ -380,7 +279,6 @@ export function AddOutCapitalGoodsDialog({
       outgoingEvidenceNumber: '',
     });
     setErrors({});
-    setStockCheckResult(null);
   };
 
   const handleClose = () => {
@@ -399,8 +297,7 @@ export function AddOutCapitalGoodsDialog({
     formData.currency !== '' &&
     formData.amount >= 0 &&
     formData.recipientName.trim() !== '' &&
-    formData.remarks.length <= 1000 &&
-    stockCheckResult?.available === true;
+    formData.remarks.length <= 1000;
 
   return (
     <Dialog
@@ -618,32 +515,6 @@ export function AddOutCapitalGoodsDialog({
               error={!!errors.qty}
               helperText={errors.qty || 'Must be greater than 0'}
             />
-
-            {/* Stock Check Result Display */}
-            {checkingStock && (
-              <Alert severity="info" icon={<CircularProgress size={20} />}>
-                Checking stock availability...
-              </Alert>
-            )}
-
-            {!checkingStock && stockCheckResult && (
-              <Alert
-                severity={stockCheckResult.available ? 'success' : 'error'}
-                sx={{ mt: 1 }}
-              >
-                {stockCheckResult.available ? (
-                  <Typography variant="body2">
-                    Stock tersedia: {formatQty(stockCheckResult.currentStock)} {formData.uom}
-                  </Typography>
-                ) : (
-                  <Typography variant="body2">
-                    Stock tidak mencukupi. Item {formData.itemCode} memiliki stock{' '}
-                    {formatQty(stockCheckResult.currentStock)} {formData.uom}, tidak cukup untuk mengeluarkan{' '}
-                    {formatQty(formData.qty)} {formData.uom}
-                  </Typography>
-                )}
-              </Alert>
-            )}
 
             <TextField
               fullWidth

@@ -109,7 +109,7 @@ export function EditCapitalGoodsTransactionDialog({
    * Pre-check stock availability when qty changes
    */
   const checkStockAvailabilityFn = async () => {
-    if (!transaction || !formData.qty || formData.qty <= 0) {
+    if (managed || !transaction || !formData.qty || formData.qty <= 0) {
       setStockCheckResult(null);
       return;
     }
@@ -175,7 +175,7 @@ export function EditCapitalGoodsTransactionDialog({
     }, 500);
 
     return () => clearTimeout(timer);
-  }, [formData.qty]);
+  }, [formData.qty, managed]);
 
   const validateForm = (): boolean => {
     const newErrors: Partial<Record<keyof FormData, string>> = {};

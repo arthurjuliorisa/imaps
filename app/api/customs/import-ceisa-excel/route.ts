@@ -1,3 +1,4 @@
+import { planOutgoingStock, refreshOutgoingStock } from '@/lib/capital-goods-outgoing/stock';
 import { allocateOutgoingReference } from '@/lib/capital-goods-outgoing/reference';
 import { authorize, errorResponse, ReceiptError, type Actor } from '@/lib/capital-goods-outgoing/contracts';
 import { assertSaveKey, registerOutgoing, localWorkflow } from '@/lib/capital-goods-outgoing/repository';
@@ -849,29 +850,34 @@ async function importCapitalGoodsTransactions(
       // Only outgoing capital goods transactions are available
       throw new Error('Capital goods incoming transactions are not supported. Only outgoing transactions are available.');
     } else {
-      // Aggregate items by itemCode to handle multiple rows with same item code
-      const aggregatedItems = aggregateItemsByCode(data.items);
+      // Managed validation groups exact stock identities; legacy grouping stays unchanged.
+      const stockPlan = actor ? await planOutgoingStock(tx, companyCode, data.items.map(item => ({
+        itemType, itemCode: item.itemCode, itemName: item.itemName, uom: item.unit, date: docDate, deduction: item.quantity,
+      }))) : [];
+      if (!actor) {
+        const aggregatedItems = aggregateItemsByCode(data.items);
 
-      // Validate stock availability for all items as of transaction date (all-or-nothing)
-      // ✅ Now validates TOTAL qty across all rows with same itemCode
-      const itemsToValidate = Array.from(aggregatedItems.entries()).map(([itemCode, item]) => ({
-        itemCode,
-        itemType: itemType,
-        qtyRequested: item.totalQty,
-      }));
+        // Validate stock availability for all items as of transaction date (all-or-nothing)
+        // ✅ Now validates TOTAL qty across all rows with same itemCode
+        const itemsToValidate = Array.from(aggregatedItems.entries()).map(([itemCode, item]) => ({
+          itemCode,
+          itemType: itemType,
+          qtyRequested: item.totalQty,
+        }));
 
-      const stockValidation = await checkBatchStockAvailability(
-        companyCode,
-        itemsToValidate,
-        docDate  // ✅ Pass transaction date for historical stock validation
-      );
+        const stockValidation = await checkBatchStockAvailability(
+          companyCode,
+          itemsToValidate,
+          docDate  // ✅ Pass transaction date for historical stock validation
+        );
 
-      if (!stockValidation.allAvailable) {
-        const insufficientItems = stockValidation.results
-          .filter(r => !r.available)
-          .map(r => `${r.itemCode}: stock pada ${docDate.toLocaleDateString('en-US')} adalah ${r.currentStock}, diminta ${r.qtyRequested}`);
+        if (!stockValidation.allAvailable) {
+          const insufficientItems = stockValidation.results
+            .filter(r => !r.available)
+            .map(r => `${r.itemCode}: stock pada ${docDate.toLocaleDateString('en-US')} adalah ${r.currentStock}, diminta ${r.qtyRequested}`);
 
-        throw new Error(`Import ditolak: stock tidak mencukupi pada tanggal ${docDate.toLocaleDateString('en-US')} untuk item berikut: ${insufficientItems.join('; ')}`);
+          throw new Error(`Import ditolak: stock tidak mencukupi pada tanggal ${docDate.toLocaleDateString('en-US')} untuk item berikut: ${insufficientItems.join('; ')}`);
+        }
       }
 
       // Create outgoing_goods record for capital goods
@@ -925,7 +931,7 @@ async function importCapitalGoodsTransactions(
           quantity: item.quantity,
         });
         // Add to snapshot items if not already added (for aggregated items)
-        if (!snapshotCodes.has(item.itemCode)) {
+        if (!actor && !snapshotCodes.has(item.itemCode)) {
           snapshotCodes.add(item.itemCode);
           snapshotItems.push({
             itemType: itemType,
@@ -935,6 +941,8 @@ async function importCapitalGoodsTransactions(
           });
         }
       });
+
+      if (actor) await refreshOutgoingStock(tx, companyCode, stockPlan);
 
       return {
         wmsId,
