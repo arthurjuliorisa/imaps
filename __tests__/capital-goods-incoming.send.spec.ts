@@ -237,6 +237,7 @@ for (const provider of providerCases) test(`production Send atomically retains $
       db.insw_tracking_log.findFirst=async({where}:any)=>where.company_code===1370?{...parent,transaction_type:requestType}:null;
       const exports:any={};const imports:any={
         '@/lib/capital-goods-incoming/send':{capitalGoodsResendEvidence,sendReceipt},
+        '@/lib/capital-goods-outgoing/send':await import('../lib/capital-goods-outgoing/send'),
         '@/lib/capital-goods-incoming/contracts':{ReceiptError,scopeFrom,expectedVersion},
         '@/lib/insw-queue/wms-coordination':{...coordination,resendWmsLog:async()=>{queueCalls++;return{status:'accepted'};}},
         'next/server':{NextResponse},'@/lib/prisma':{prisma:db},

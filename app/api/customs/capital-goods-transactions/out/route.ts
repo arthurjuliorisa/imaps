@@ -7,6 +7,9 @@ import { logActivity } from '@/lib/log-activity';
 import { createInswIntegrationService } from '@/lib/services/insw-service.factory';
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
+import { allocateOutgoingReference, outgoingDocumentDate } from '@/lib/capital-goods-outgoing/reference';
+import { authorize, errorResponse, ReceiptError } from '@/lib/capital-goods-outgoing/contracts';
+import { assertSaveKey, registerOutgoing, localWorkflow } from '@/lib/capital-goods-outgoing/repository';
 
 /**
  * Zod schema for outgoing capital goods transaction validation
@@ -95,6 +98,7 @@ function generateInvoiceNumber(): string {
  * @returns Created transaction with wms_id
  */
 export async function POST(request: Request) {
+  let managed = false;
   try {
     // Check authentication
     const authCheck = await checkAuth();
@@ -113,10 +117,19 @@ export async function POST(request: Request) {
 
     // Parse and validate request body
     const body = await request.json();
+    managed = body.workflow === localWorkflow;
+    const actor = managed ? await authorize(request, 'create') : undefined;
+    if (managed) {
+      if (actor!.company !== companyCode) throw new ReceiptError('FORBIDDEN', 403);
+      const company = await prisma.companies.findUnique({ where: { code: companyCode } });
+      if (!company || company.status !== 'ACTIVE' || company.deleted_at || !['BZ', 'SEZ'].includes(company.company_type ?? '')) return NextResponse.json({ message: 'Active BZ/SEZ company required' }, { status: 403 });
+    }
     let validatedData: OutgoingCapitalGoodsInput;
 
     try {
-      validatedData = OutgoingCapitalGoodsSchema.parse(body);
+      const documentDate = managed ? outgoingDocumentDate(body.date) : undefined;
+      validatedData = OutgoingCapitalGoodsSchema.parse(documentDate ? { ...body, date: documentDate } : body);
+      if (documentDate) validatedData.date = documentDate;
     } catch (error) {
       if (error instanceof z.ZodError) {
         return NextResponse.json(
@@ -137,7 +150,7 @@ export async function POST(request: Request) {
 
     // Validate date is not in the future
     const now = new Date();
-    const today = new Date(Date.UTC(
+    const today = managed ? outgoingDocumentDate(new Date().toISOString()) : new Date(Date.UTC(
       now.getFullYear(),
       now.getMonth(),
       now.getDate(),
@@ -179,10 +192,12 @@ export async function POST(request: Request) {
     // Execute transaction
     const result = await prisma.$transaction(async (tx) => {
       // 1. Generate WMS ID and invoice number
-      const wmsId = generateWmsId(itemType);
+      const key = managed ? await assertSaveKey(tx, companyCode, body.saveKey) : undefined;
+      const wmsId = managed ? await allocateOutgoingReference(tx, companyCode, date) : generateWmsId(itemType);
       const invoiceNumber = generateInvoiceNumber();
       // Use provided outgoingEvidenceNumber or auto-generate from wmsId if not provided
       const evidenceNumber = outgoingEvidenceNumber?.trim() || wmsId;
+      if (managed && evidenceNumber.length > 50) throw new ReceiptError('EVIDENCE_NUMBER_TOO_LONG', 400);
 
       // 2. Create outgoing_goods record
       const outgoingGood = await tx.outgoing_goods.create({
@@ -219,6 +234,8 @@ export async function POST(request: Request) {
           amount: new Prisma.Decimal(amount),
         },
       });
+
+      if (actor && key) await registerOutgoing(tx, actor, { company: companyCode, id: outgoingGood.id, date: date.toISOString().slice(0, 10), reference: wmsId }, key);
 
       // Return transaction details
       return {
@@ -295,7 +312,7 @@ export async function POST(request: Request) {
 
     // Transmit to INSW (async, non-blocking)
     // Only transmit if company type is SEZ
-    (async () => {
+    if (!managed) (async () => {
       try {
         // Check company type
         const company = await prisma.companies.findUnique({
@@ -368,13 +385,14 @@ export async function POST(request: Request) {
     );
 
   } catch (error: any) {
+    if (error instanceof ReceiptError || managed && ['P2002', 'P2034'].includes(error.code)) return errorResponse(error);
     console.error('[API Error] Failed to create outgoing capital goods transaction:', error);
 
     // Handle specific Prisma errors
     if (error.code === 'P2002') {
       return NextResponse.json(
         { message: 'Duplicate transaction detected', error: error.message },
-        { status: 400 }
+        { status: managed ? 409 : 400 }
       );
     }
 

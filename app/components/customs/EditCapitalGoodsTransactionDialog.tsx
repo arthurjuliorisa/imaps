@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Dialog,
   DialogTitle,
@@ -24,6 +24,7 @@ import dayjs, { Dayjs } from 'dayjs';
 import { Save, Close } from '@mui/icons-material';
 import { useToast } from '@/app/components/ToastProvider';
 import { formatQty } from '@/lib/utils/format';
+import type { OutgoingDTO } from '@/lib/capital-goods-outgoing/contracts';
 import type { CapitalGoodsTransaction } from '@/types/transaction';
 
 interface FormData {
@@ -49,6 +50,7 @@ interface EditCapitalGoodsTransactionDialogProps {
   transaction: CapitalGoodsTransaction | null;
   onClose: () => void;
   onSuccess: () => void;
+  managed?: OutgoingDTO;
 }
 
 const CURRENCIES = ['USD', 'IDR', 'CNY', 'EUR', 'JPY'];
@@ -59,7 +61,9 @@ export function EditCapitalGoodsTransactionDialog({
   transaction,
   onClose,
   onSuccess,
+  managed,
 }: EditCapitalGoodsTransactionDialogProps) {
+  const submitting = useRef(false);
   const theme = useTheme();
   const toast = useToast();
   const [loading, setLoading] = useState(false);
@@ -203,10 +207,12 @@ export function EditCapitalGoodsTransactionDialog({
   };
 
   const handleSubmit = async () => {
+    if (submitting.current) return;
     if (!validateForm() || !transaction) {
       return;
     }
 
+    submitting.current = true;
     setLoading(true);
     try {
       const response = await fetch(`/api/customs/capital-goods-transactions/${transaction.id}`, {
@@ -215,6 +221,7 @@ export function EditCapitalGoodsTransactionDialog({
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
+          ...(managed ? { outgoing_date: managed.date, reference: managed.reference, version: managed.version, itemId: transaction.sourceItemId } : {}),
           docDate: formData.date?.toISOString(),
           qty: formData.qty,
           currency: formData.currency,
@@ -239,6 +246,7 @@ export function EditCapitalGoodsTransactionDialog({
       console.error('Error updating transaction:', error);
       toast.error(error instanceof Error ? error.message : 'Failed to update transaction');
     } finally {
+      submitting.current = false;
       setLoading(false);
     }
   };

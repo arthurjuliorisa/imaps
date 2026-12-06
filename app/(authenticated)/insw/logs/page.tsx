@@ -46,7 +46,7 @@ import { provenanceLabel, type OperationalState } from '@/lib/insw-queue/operati
 
 // Frozen JSON strings remain unchanged in storage and transport.
 function normalizeInswRequestPayload(transactionType: string | undefined, payload: unknown): unknown {
-  if (transactionType !== 'capital_goods_in' || typeof payload !== 'string') return payload;
+  if (!['capital_goods_in', 'capital_goods_out'].includes(transactionType ?? '') || typeof payload !== 'string') return payload;
   try {
     const parsed: unknown = JSON.parse(payload);
     return parsed !== null && typeof parsed === 'object' ? parsed : payload;

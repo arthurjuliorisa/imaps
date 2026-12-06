@@ -173,6 +173,7 @@ export async function GET(request: Request) {
         -- Capital Goods IN from incoming_goods
         SELECT
           ig.id,
+          igi.id AS source_item_id,
           ig.wms_id,
           ig.company_code,
           c.name as company_name,
@@ -212,6 +213,7 @@ export async function GET(request: Request) {
         -- Capital Goods OUT from outgoing_goods
         SELECT
           og.id,
+          ogi.id AS source_item_id,
           og.wms_id,
           og.company_code,
           c.name as company_name,
@@ -261,6 +263,7 @@ export async function GET(request: Request) {
       no: offset + index + 1,
       id: `${row.transaction_type}-${row.id}-${row.item_code}-${offset + index}`,
       wmsId: row.wms_id,
+      sourceItemId: row.source_item_id,
       companyCode: row.company_code,
       companyName: row.company_name,
       transactionType: row.transaction_type,

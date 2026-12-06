@@ -195,7 +195,8 @@ export class INSWIntegrationRepository {
 
   async getLaporanPengeluaranByWmsIds(
     companyCode: number,
-    wmsIds: string[]
+    wmsIds: string[],
+    source?: { id: number; date: string }
   ): Promise<LaporanPengeluaranView[]> {
     if (wmsIds.length === 0) {
       return [];
@@ -223,13 +224,15 @@ export class INSWIntegrationRepository {
       FROM vw_laporan_pengeluaran
       WHERE company_code = $1
         AND wms_id = ANY($2::text[])
+        ${source ? 'AND id = $3 AND doc_date = $4::date' : ''}
       ORDER BY doc_date, id
     `;
 
-    const result = await prisma.$queryRawUnsafe<LaporanPengeluaranView[]>(
+    const result = await (source ? this.incomingDatabase : prisma).$queryRawUnsafe<LaporanPengeluaranView[]>(
       query,
       companyCode,
-      wmsIds
+      wmsIds,
+      ...(source ? [source.id, source.date] : [])
     );
 
     return result;

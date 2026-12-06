@@ -1,5 +1,6 @@
 'use client';
 
+import { OutgoingStatus, outgoingTuple, outgoingKey, useOutgoingStatuses } from '@/app/components/customs/capital-goods-outgoing/OutgoingStatus';
 import { ReceiptDialog } from '@/app/components/customs/capital-goods-incoming/ReceiptDialog';
 import { ImportDialog as IncomingImportDialog } from '@/app/components/customs/capital-goods-incoming/ImportDialog';
 import { ReceiptStatus, receiptKey, receiptTuple, useReceiptStatuses } from '@/app/components/customs/capital-goods-incoming/ReceiptStatus';
@@ -45,6 +46,7 @@ export default function CapitalGoodsTransactionsPage() {
   const [incomingImportOpen, setIncomingImportOpen] = useState(false);
   const company = session?.user.companyCode ?? '';
   const incomingStatus = useReceiptStatuses(data, company);
+  const outgoingStatus = useOutgoingStatuses(data, company);
   const listGeneration = useRef(0);
 
   const [loading, setLoading] = useState(false);
@@ -63,6 +65,12 @@ export default function CapitalGoodsTransactionsPage() {
   const listScope = JSON.stringify([company, startDate, endDate, paginationModel.page, paginationModel.pageSize, searchQuery]);
   const activeListScope = useRef(listScope);
   activeListScope.current = listScope;
+
+  const outgoingFor = (row: CapitalGoodsTransaction | null) => {
+    const t = row && outgoingTuple(row);
+    return t ? outgoingStatus.receipts.get(`${t.id}/${t.outgoing_date}/${t.reference}`) : undefined;
+  };
+  const selectedOutgoing = outgoingFor(selectedTransaction);
 
   const columns: GridColDef[] = [
     {
@@ -194,7 +202,12 @@ export default function CapitalGoodsTransactionsPage() {
             const value = t ? incomingStatus.receipts.get(`${t.id}/${t.incoming_date}/${t.reference}`) : undefined;
             return value && String(value.company) === company ? <ReceiptStatus key={`${receiptKey(value)}/${value.version}`} value={value} stale={incomingStatus.stale.has(receiptKey(value))} invalidate={incomingStatus.invalidate} refresh={incomingStatus.refresh} onSuccess={() => { void fetchData(); }} /> : null;
           })()}
-          {isAdmin && params.row.transactionType === 'OUT' && (
+          {(() => {
+            const value = outgoingFor(params.row);
+            return value ? <OutgoingStatus key={outgoingKey(value)} value={value} stale={outgoingStatus.stale.has(outgoingKey(value))}
+              invalidate={outgoingStatus.invalidate} refresh={outgoingStatus.refresh} onEdit={() => handleEdit(params.row)} onDelete={() => handleDeleteClick(params.row)} /> : null;
+          })()}
+          {isAdmin && params.row.transactionType === 'OUT' && outgoingStatus.loaded && !outgoingFor(params.row) && (
             <>
               <Tooltip title="Edit">
                 <IconButton
@@ -283,12 +296,14 @@ export default function CapitalGoodsTransactionsPage() {
   };
 
   const handleDeleteConfirm = async () => {
-    if (!selectedTransaction) return;
+    if (!selectedTransaction || deleting) return;
+    if (selectedOutgoing && (!selectedOutgoing.actions.delete || !outgoingStatus.invalidate(selectedOutgoing))) return;
 
     setDeleting(true);
     try {
       const response = await fetch(`/api/customs/capital-goods-transactions/${selectedTransaction.id}`, {
         method: 'DELETE',
+        ...(selectedOutgoing ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ outgoing_date: selectedOutgoing.date, reference: selectedOutgoing.reference, version: selectedOutgoing.version }) } : {}),
       });
 
       if (!response.ok) {
@@ -302,6 +317,7 @@ export default function CapitalGoodsTransactionsPage() {
     } catch (error) {
       console.error('Error deleting transaction:', error);
       toast.error('Failed to delete transaction');
+      if (selectedOutgoing) await outgoingStatus.refresh(selectedOutgoing).catch(() => undefined);
     } finally {
       setDeleting(false);
     }
@@ -429,7 +445,7 @@ export default function CapitalGoodsTransactionsPage() {
                 color="error"
                 startIcon={<RemoveIcon />}
                 onClick={handleAddOut}
-                disabled={loading}
+                disabled={loading || !outgoingStatus.create}
               >
                 Add OUT
               </Button>
@@ -439,7 +455,7 @@ export default function CapitalGoodsTransactionsPage() {
                 color="error"
                 startIcon={<UploadFileIcon />}
                 onClick={handleImportExcel}
-                disabled={loading}
+                disabled={loading || !outgoingStatus.create}
               >
                 Import OUT
               </Button>
@@ -454,6 +470,7 @@ export default function CapitalGoodsTransactionsPage() {
       }
     >
       {incomingStatus.error && <Alert severity="error">{incomingStatus.error}</Alert>}
+      {outgoingStatus.error && <Alert severity="error">{outgoingStatus.error}</Alert>}
       <Box sx={{ width: '100%', mt: 3 }}>
         <Box sx={{ display: 'flex', justifyContent: 'flex-end', mb: 3, px: 3 }}>
           <TextField
@@ -540,6 +557,7 @@ export default function CapitalGoodsTransactionsPage() {
       <EditCapitalGoodsTransactionDialog
         open={editDialogOpen}
         transaction={selectedTransaction}
+        managed={selectedOutgoing}
         onClose={() => {
           setEditDialogOpen(false);
           setSelectedTransaction(null);

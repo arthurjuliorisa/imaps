@@ -99,7 +99,7 @@ test('Capital Goods IN request copy and large request download both use formatte
   expect(original).toBe(JSON.stringify(body));
 });
 
-test('normalization preserves malformed and scalar text and leaves existing transaction paths unchanged', () => {
+test('normalization supports frozen OUT bytes, preserves malformed/scalar text and ordinary paths', () => {
   for (const raw of ['{"data":', '<script>text</script>', 'null', 'false']) {
     const view = render({ 1: false, 15: true, 16: '11', 17: { ...cgLog, insw_request_payload: raw } });
     expect(elements(view.tree).find(e => e.type === 'pre').props.children).toBe(JSON.stringify(raw, null, 2));
@@ -107,7 +107,7 @@ test('normalization preserves malformed and scalar text and leaves existing tran
   }
   for (const type of ['incoming', 'scrap_in', 'capital_goods_out']) {
     const view = render({ 1: false, 15: true, 16: '11', 17: { ...cgLog, transaction_type: type } });
-    expect(elements(view.tree).find(e => e.type === 'pre').props.children).toBe(JSON.stringify(cgLog.insw_request_payload, null, 2));
+    expect(elements(view.tree).find(e => e.type === 'pre').props.children).toBe(JSON.stringify(type === 'capital_goods_out' ? JSON.parse(cgLog.insw_request_payload as string) : cgLog.insw_request_payload, null, 2));
     expect(view.text).not.toContain('INSW Message');
   }
 });

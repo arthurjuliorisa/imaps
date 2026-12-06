@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Dialog,
   DialogTitle,
@@ -101,9 +101,13 @@ export function AddOutCapitalGoodsDialog({
   } | null>(null);
   const [checkingStock, setCheckingStock] = useState(false);
 
+  const saveKey = useRef('');
+  const submitting = useRef(false);
+
   // Fetch capital goods items from master
   useEffect(() => {
     if (open) {
+      saveKey.current = crypto.randomUUID();
       fetchCapitalGoodsItems();
     }
   }, [open]);
@@ -302,11 +306,13 @@ export function AddOutCapitalGoodsDialog({
   };
 
   const handleSubmit = async () => {
+    if (submitting.current) return;
     if (!validateForm()) {
       toast.error('Please fix validation errors');
       return;
     }
 
+    submitting.current = true;
     setLoading(true);
     try {
       const response = await fetch('/api/customs/capital-goods-transactions/out', {
@@ -315,6 +321,8 @@ export function AddOutCapitalGoodsDialog({
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
+          workflow: 'LOCAL_CAPITAL_GOODS_OUT_V1',
+          saveKey: saveKey.current,
           date: formData.date?.format('YYYY-MM-DD'),
           itemCode: formData.itemCode,
           itemName: formData.itemName,
@@ -338,7 +346,8 @@ export function AddOutCapitalGoodsDialog({
         throw new Error(error.message || 'Failed to submit entry');
       }
 
-      toast.success('Outgoing capital goods transaction added successfully');
+      const result = await response.json();
+      toast.success(`OUT ${result.data.wmsId} saved. Finalize it from the transaction list.`);
       resetForm();
       onSuccess();
       onClose();
@@ -346,6 +355,7 @@ export function AddOutCapitalGoodsDialog({
       console.error('Error submitting form:', error);
       toast.error(error instanceof Error ? error.message : 'Failed to submit entry');
     } finally {
+      submitting.current = false;
       setLoading(false);
     }
   };

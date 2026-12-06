@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Dialog,
   DialogTitle,
@@ -68,6 +68,9 @@ export function ImportCeisaExcelDialog({
   allowDirectionChange = true,
 }: ImportCeisaExcelDialogProps) {
   const toast = useToast();
+  const saveKey = useRef('');
+  const submitting = useRef(false);
+  useEffect(() => { if (open) saveKey.current = crypto.randomUUID(); }, [open]);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -120,11 +123,13 @@ export function ImportCeisaExcelDialog({
   };
 
   const handleImport = async () => {
+    if (submitting.current) return;
     if (!selectedFile) {
       toast.error('Please select a file');
       return;
     }
 
+    submitting.current = true;
     setLoading(true);
     setErrors([]);
 
@@ -133,6 +138,10 @@ export function ImportCeisaExcelDialog({
       formData.append('file', selectedFile);
       formData.append('transactionType', transactionType);
       formData.append('direction', direction);
+      if (transactionType === 'CAPITAL_GOODS' && direction === 'OUT') {
+        formData.append('workflow', 'LOCAL_CAPITAL_GOODS_OUT_V1');
+        formData.append('saveKey', saveKey.current);
+      }
       if (transactionType === 'CAPITAL_GOODS') {
         formData.append('itemType', itemType);
       }
@@ -186,6 +195,7 @@ export function ImportCeisaExcelDialog({
         'Silakan periksa koneksi internet Anda dan coba lagi.',
       ]);
     } finally {
+      submitting.current = false;
       setLoading(false);
     }
   };

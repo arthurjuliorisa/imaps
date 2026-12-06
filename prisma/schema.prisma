@@ -1495,3 +1495,32 @@ model capital_goods_incoming_controls {
   @@id([company_code, incoming_good_id, incoming_date])
   @@unique([company_code, wms_id])
 }
+
+
+model capital_goods_outgoing_controls {
+  company_code       Int
+  outgoing_good_id   Int
+  outgoing_date      DateTime @db.Date
+  wms_id             String @db.VarChar(100)
+  save_key           String @db.Uuid
+  version            Int @default(1)
+  created_by         String @db.VarChar(100)
+  updated_by         String @db.VarChar(100)
+  created_at         DateTime @default(now()) @db.Timestamptz(6)
+  updated_at         DateTime @default(now()) @db.Timestamptz(6)
+  lock_kind          String? @db.VarChar(3)
+  locked_by          String? @db.VarChar(100)
+  locked_at          DateTime? @db.Timestamptz(6)
+  locked_version     Int?
+  send_state         String @default("NONE") @db.VarChar(20)
+  claim_id           String? @unique @db.Uuid
+  tracking_log_id    BigInt? @unique
+  claimed_at         DateTime? @db.Timestamptz(6)
+  armed_at           DateTime? @db.Timestamptz(6)
+  outcome_code       String? @db.VarChar(100)
+  outcome_at         DateTime? @db.Timestamptz(6)
+
+  @@id([company_code, outgoing_good_id, outgoing_date])
+  @@unique([company_code, wms_id])
+  @@unique([company_code, save_key])
+}

@@ -716,11 +716,13 @@ export class INSWIntegrationService {
 
   async convertCapitalGoodsOutToINSWByWmsIds(
     companyCode: number,
-    wmsIds: string[]
+    wmsIds: string[],
+    source?: { id: number; date: string }
   ): Promise<INSWTransaksiPayload> {
     const data = await this.repository.getLaporanPengeluaranByWmsIds(
       companyCode,
-      wmsIds
+      wmsIds,
+      source
     );
 
     if (data.length === 0) {

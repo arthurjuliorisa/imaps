@@ -203,6 +203,7 @@ test('Capital Goods grid routes exact owned receipts to dedicated actions and pr
   const refreshes: any[] = [];
   const local = receiptComponent.exports;
   const grid = component('CapitalGoodsTransactions', 'app/(authenticated)/customs/capital-goods-transactions/page.tsx', {
+    '@/app/components/customs/capital-goods-outgoing/OutgoingStatus': { outgoingTuple: () => null, useOutgoingStatuses: () => ({ receipts: new Map(), stale: new Set(), loaded: true, create: true }) },
     'next-auth/react': { useSession: () => ({ data: { user: { companyCode: company, role: 'ADMIN' } } }) },
     '@mui/x-data-grid': { DataGrid: 'DataGrid' },
     '@/app/components/customs/capital-goods-incoming/ReceiptDialog': { ReceiptDialog: 'ReceiptDialog' },
