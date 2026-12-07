@@ -22,7 +22,7 @@ test.afterAll(() => { net.Socket.prototype.connect = savedConnect; globalThis.fe
 
 // Render the actual page JSX with fixture state. This is static component
 // verification, not an authenticated browser or CSS/keyboard acceptance test.
-function render(overrides: Record<number, unknown> = {}, page: 'insw' | 'wms' = 'insw') {
+function render(overrides: Record<number, unknown> = {}, page: 'insw' | 'wms' = 'insw', globals: Record<string, unknown> = {}) {
   let slot = 0;
   const hooks = { ...React, useState: (initial: unknown) => {
     const index = slot++; return [index in overrides ? overrides[index] : initial, () => {}];
@@ -47,11 +47,12 @@ function render(overrides: Record<number, unknown> = {}, page: 'insw' | 'wms' = 
   const source = readFileSync(page === 'insw' ? 'app/(authenticated)/insw/logs/page.tsx' : 'app/(authenticated)/settings/wms-logs/page.tsx', 'utf8');
   const exports: any = {};
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true } }).outputText,
-    { exports, require: (name: string) => imports[name], URLSearchParams });
+    { exports, require: (name: string) => imports[name], URLSearchParams, ...globals });
   // SSR does not render MUI portals. Render Dialog children inline for assertions.
   (imports['@mui/material'] as any).Dialog = ({ open, children }: any) => open ? React.createElement('section', null, children) : null;
-  const html = renderToStaticMarkup(exports.default());
-  return { html, text: html.replace(/<style[\s\S]*?<\/style>/g, '').replace(/<[^>]+>/g, '') };
+  const tree = exports.default();
+  const html = renderToStaticMarkup(tree);
+  return { tree, html, text: html.replace(/<style[\s\S]*?<\/style>/g, '').replace(/<[^>]+>/g, '') };
 }
 const q = { id: 'q', status: 'FAILED', delivery_state: 'KNOWN_FAILURE', cycle: 1, intent: 'SOURCE_COMMIT',
   retry_index: 10, max_auto_retry_snapshot: 10, attempts_started: 11, queued_at: '2026-11-01T00:00:00Z', next_eligible_at: '2026-11-01T00:00:00Z', latest_log_id: '11' };
@@ -60,6 +61,67 @@ const log = { id: '11', transaction_type: 'incoming', insw_status: 'FAILED', ret
     cycle: 1, retry_index: i, max_auto_retry_snapshot: 2, delivery_state: 'KNOWN_FAILURE', outcome: 'FAILED',
     claimed_at: '2026-11-01T00:00:00Z', started_at: null, completed_at: null, log_id: String(i + 1),
     provenance: i === 0 ? 'SIMULATED_REMOTE_REJECTION' : i === 2 ? 'REAL_INSW_TEST_RESPONSE' : null, http_code: '503' })) } };
+
+const cgBody = { data: [{ kdKegiatan: '30', dokumenKegiatan: [{ barangTransaksi: [{ kdBarang: 'SYNTHETIC' }] }] }] };
+const cgLog = { ...log, transaction_type: 'capital_goods_in', current_queue: null, queue_id: null, attempt_history: null,
+  insw_status: 'FAILED', insw_request_payload: JSON.stringify(cgBody), insw_error: 'UNRECOGNIZED_CODE_02',
+  insw_response: { status: false, code: '02', message: 'Validasi dokumen <script>synthetic</script> gagal', httpStatus: 400, httpStatusText: 'Bad Request', contentType: 'application/json; charset=utf-8' },
+  metadata: { capitalGoodsInOutcome: { state: 'UNKNOWN', code: 'UNRECOGNIZED_CODE_02', http: 400, bytes: 90,
+    observedAt: '2026-12-03T14:30:25.595Z', evidence: { state: 'COMPLETE', format: 'JSON', contentType: 'application/json' } } } };
+const elements = (tree: any): any[] => !tree || typeof tree !== 'object' ? []
+  : Array.isArray(tree) ? tree.flatMap(elements) : [tree, ...elements(tree.props?.children)];
+
+test('Capital Goods IN uses producer FAILED and response fields while preserving the frozen request', () => {
+  const original = cgLog.insw_request_payload;
+  const view = render({ 1: false, 15: true, 16: '11', 17: cgLog });
+  const pres = elements(view.tree).filter(e => e.type === 'pre').map(e => e.props.children);
+  expect(JSON.parse(pres[0])).toEqual(cgBody); expect(pres[0]).toContain('\n');
+  expect(JSON.parse(pres[1])).toEqual(cgLog.insw_response);
+  expect(view.text).toContain('Validasi dokumen');
+  expect(view.text).toContain('UNRECOGNIZED_CODE_02'); expect(view.text).toContain('httpStatus');
+  expect(view.text).toContain('Failed'); expect(view.text).toContain('remote receipt may still need verification'); expect(view.html).not.toContain('<script>synthetic</script>');
+  expect(cgLog.insw_request_payload).toBe(original);
+});
+
+test('Capital Goods IN request copy and large request download both use formatted objects without changing evidence', async () => {
+  let copied = ''; let downloaded: Blob | undefined;
+  const globals = { navigator: { clipboard: { writeText: async (s: string) => { copied = s; } } }, setTimeout: () => 0,
+    Blob, URL: { createObjectURL: (blob: Blob) => { downloaded = blob; return 'blob:offline'; }, revokeObjectURL() {} },
+    document: { createElement: () => ({ click() {}, remove() {} }), body: { appendChild() {} } } };
+  const small = render({ 1: false, 15: true, 16: '11', 17: cgLog }, 'insw', globals);
+  elements(small.tree).find(e => e.props?.['aria-label'] === 'Copy request payload').props.onClick();
+  expect(JSON.parse(copied)).toEqual(cgBody); expect(copied).toContain('\n');
+  const body = { data: [{ dokumenKegiatan: [{ barangTransaksi: Array.from({ length: 101 }, () => ({ kdBarang: 'SYNTHETIC' })) }] }] };
+  const original = JSON.stringify(body);
+  const large = render({ 1: false, 15: true, 16: '11', 17: { ...cgLog, insw_request_payload: original } }, 'insw', globals);
+  elements(large.tree).find(e => e.props?.children === 'Download JSON Payload').props.onClick();
+  expect(JSON.parse(await downloaded!.text())).toEqual(body); expect(await downloaded!.text()).toContain('\n');
+  expect(original).toBe(JSON.stringify(body));
+});
+
+test('normalization supports frozen OUT bytes, preserves malformed/scalar text and ordinary paths', () => {
+  for (const raw of ['{"data":', '<script>text</script>', 'null', 'false']) {
+    const view = render({ 1: false, 15: true, 16: '11', 17: { ...cgLog, insw_request_payload: raw } });
+    expect(elements(view.tree).find(e => e.type === 'pre').props.children).toBe(JSON.stringify(raw, null, 2));
+    expect(view.html).not.toContain('<script>text</script>');
+  }
+  for (const type of ['incoming', 'scrap_in', 'capital_goods_out']) {
+    const view = render({ 1: false, 15: true, 16: '11', 17: { ...cgLog, transaction_type: type } });
+    expect(elements(view.tree).find(e => e.type === 'pre').props.children).toBe(JSON.stringify(type === 'capital_goods_out' ? JSON.parse(cgLog.insw_request_payload as string) : cgLog.insw_request_payload, null, 2));
+    expect(view.text).not.toContain('INSW Message');
+  }
+});
+
+test('existing response renderer preserves malformed content and absent historical evidence safely', () => {
+  for (const response of [{ rawResponse: '{"message":', httpStatus: 400 }, { data: null, httpStatus: 400 }, { data: false, httpStatus: 400 }]) {
+    const view = render({ 1: false, 15: true, 16: '11', 17: { ...cgLog, insw_response: response } });
+    expect(JSON.parse(elements(view.tree).filter(e => e.type === 'pre')[1].props.children)).toEqual(response);
+  }
+  const historical = render({ 1: false, 15: true, 16: '149765', 17: { ...cgLog, id: '149765', insw_status: 'UNKNOWN', metadata: {}, insw_response: { state: 'UNKNOWN', code: 'UNRECOGNIZED_CODE_02', http: 400, bytes: 61 } } });
+  expect(historical.text).not.toContain('Data belum diproses.'); expect(historical.text).not.toContain('Validasi dokumen');
+  expect(historical.text).toContain('On Hold');
+  expect(() => render({ 1: false, 15: true, 16: '11', 17: { ...cgLog, insw_response: null } })).not.toThrow();
+});
 
 test('rendered history shows readable chronology and explicit persisted provenance', () => {
   const view = render({ 1: false, 15: true, 16: '11', 17: log });
@@ -232,4 +294,34 @@ for (const can_resend of [false, true]) test(`HELD list/detail respect backend s
       expect(view.html).toContain('Manual Resend');
     } else expect(view.text).not.toContain('duplicate-processing risk');
   }
+});
+
+test('reported CG IN response shows Failed and observed HTTP fields through existing response and copy controls', async () => {
+  const response = { code: '02', status: false, message: 'Data belum diproses.', httpStatus: 400, httpStatusText: 'Bad Request', contentType: 'application/json; charset=utf-8' };
+  const fixture = { ...cgLog, insw_response: response, metadata: { capitalGoodsInOutcome: {
+    ...cgLog.metadata.capitalGoodsInOutcome, evidence: { state: 'COMPLETE', format: 'JSON', contentType: 'application/json; charset=utf-8', statusText: 'Bad Request' },
+  } } };
+  let copied = '';
+  const view = render({ 1: false, 15: true, 16: '11', 17: fixture }, 'insw', {
+    navigator: { clipboard: { writeText: async (s: string) => { copied = s; } } }, setTimeout: () => 0,
+  });
+  expect(view.text).toContain('Failed'); expect(view.text).not.toContain('Not Recorded');
+  const list = render({ 0: [fixture], 1: false });
+  expect(list.text).toContain('Failed'); expect(list.html).not.toContain('Manual Resend');
+  expect(view.text).toContain(response.message); expect(view.text).toContain('remote receipt may still need verification');
+  expect(view.html).not.toContain('Manual Resend');
+  const rendered = JSON.parse(elements(view.tree).filter(e => e.type === 'pre')[1].props.children);
+  expect(rendered).toEqual(response);
+  expect(view.text).toContain('httpStatus'); expect(view.text).toContain('Bad Request');
+  expect(view.text).toContain('application/json; charset=utf-8');
+  await elements(view.tree).find(e => e.props?.['aria-label'] === 'Copy INSW response').props.onClick();
+  expect(JSON.parse(copied)).toEqual(rendered); expect(fixture.insw_response).toEqual(response);
+});
+
+test('existing detail shows conflicting provider fields inside data and observed HTTP metadata', () => {
+  const provider = { ...cgLog.insw_response, httpStatus: 999, httpStatusText: 'provider value' };
+  const response = { data: provider, httpStatus: 400, httpStatusText: 'Bad Request', contentType: 'application/json; charset=utf-8' };
+  const view = render({ 1: false, 15: true, 16: '11', 17: { ...cgLog, insw_response: response } });
+  expect(JSON.parse(elements(view.tree).filter(e => e.type === 'pre')[1].props.children)).toEqual(response);
+  expect(view.text).toContain('provider value'); expect(view.text).toContain('Bad Request');
 });

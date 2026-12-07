@@ -204,3 +204,15 @@ test('CSV click closure preserves filters, downloads filename and distinguishes 
     }
   }
 });
+
+for (const state of ['SUCCESS', 'REJECTED', 'UNKNOWN']) test(`CG IN direct ${state} uses existing toast and refreshes without claiming queue admission`, async () => {
+  const message = `Direct result ${state}`; const calls: string[] = [];
+  const view = component(source, async (url, init) => {
+    calls.push(url); return init?.method === 'POST'
+      ? { ok: true, status: 200, json: async () => ({ delivery: 'direct', state, message }) } : reply();
+  });
+  await view.handlers.handleResend('synthetic');
+  expect(state === 'SUCCESS' ? view.successes : view.errors).toEqual([message]);
+  expect(state === 'SUCCESS' ? view.errors : view.successes).toEqual([]);
+  expect(calls).toHaveLength(2);
+});

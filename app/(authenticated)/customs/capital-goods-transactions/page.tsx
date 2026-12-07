@@ -1,16 +1,21 @@
 'use client';
 
+import { OutgoingStatus, outgoingTuple, outgoingKey, useOutgoingStatuses } from '@/app/components/customs/capital-goods-outgoing/OutgoingStatus';
+import { ReceiptDialog } from '@/app/components/customs/capital-goods-incoming/ReceiptDialog';
+import { ImportDialog as IncomingImportDialog } from '@/app/components/customs/capital-goods-incoming/ImportDialog';
+import { ReceiptStatus, receiptKey, receiptTuple, useReceiptStatuses } from '@/app/components/customs/capital-goods-incoming/ReceiptStatus';
+
 import { reportingUomPdfColumns } from '@/lib/customs/reporting-uom-columns';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useSession } from 'next-auth/react';
-import { Box, Stack, Button, CircularProgress, Typography, TextField, InputAdornment, IconButton, Tooltip, Dialog, DialogTitle, DialogContent, DialogContentText, DialogActions } from '@mui/material';
+import { Box, Stack, Button, CircularProgress, Typography, TextField, InputAdornment, IconButton, Tooltip, Alert, Chip } from '@mui/material';
 import {
+  AddCircleOutline as AddIcon,
   RemoveCircleOutline as RemoveIcon,
   UploadFile as UploadFileIcon,
   Search as SearchIcon,
-  Edit as EditIcon,
-  Delete as DeleteIcon
+  Edit as EditIcon
 } from '@mui/icons-material';
 import { DataGrid, GridColDef, GridRenderCellParams } from '@mui/x-data-grid';
 import { ReportLayout } from '@/app/components/customs/ReportLayout';
@@ -21,8 +26,42 @@ import { ImportCeisaExcelDialog } from '@/app/components/customs/ImportCeisaExce
 import { EditCapitalGoodsTransactionDialog } from '@/app/components/customs/EditCapitalGoodsTransactionDialog';
 import { useToast } from '@/app/components/ToastProvider';
 import { exportToExcel, exportToPDF, formatDate } from '@/lib/exportUtils';
-import { formatQty, formatAmount } from '@/lib/utils/format';
+import { formatQty } from '@/lib/utils/format';
 import type { CapitalGoodsTransaction } from '@/types/transaction';
+
+// Presentation only: companyType comes from the existing OUT batch for this transacting company.
+function CapitalGoodsStatusBadge({ dimension, value, companyType, loading, stale = false }: {
+  dimension: 'transaction' | 'insw';
+  value?: { locked: boolean; send: import('@/lib/capital-goods-incoming/contracts').SendState; observedHttp?: number | null; reason?: string | null };
+  companyType?: string; loading: boolean; stale?: boolean;
+}) {
+  let label = 'Not Available';
+  let color: 'default' | 'success' | 'warning' | 'error' = 'default';
+  let explanation = 'Status evidence is unavailable for this record.';
+  if (dimension === 'transaction' && value) {
+    const submitted = companyType === 'BZ' && value.locked && value.send === 'NONE';
+    label = submitted ? 'Locked · Submitted' : value.locked ? 'Locked' : 'Open';
+    color = submitted ? 'success' : 'default';
+    explanation = submitted ? 'Submitted locally and locked; no INSW transmission occurs.' : 'Transaction lock status; a lock does not confirm INSW delivery.';
+  } else if (dimension === 'insw' && companyType === 'BZ') {
+    label = 'Not Applicable';
+    explanation = 'BZ transactions are submitted locally without INSW transmission.';
+  } else if (dimension === 'insw' && value) {
+    explanation = 'Delivery evidence from the latest loaded status. Review uncertain outcomes in INSW Logs.';
+    if (value.send === 'SUCCESS') { label = 'Sent'; color = 'success'; }
+    else if (value.send === 'REJECTED' || value.send === 'UNKNOWN' && typeof value.observedHttp === 'number' && value.observedHttp >= 400 && value.observedHttp <= 599) { label = 'Failed'; color = 'error'; }
+    else if (value.send === 'PREP_FAILED') { label = 'Preparation Failed'; color = 'error'; }
+    else if (value.send === 'CLAIMED' || value.send === 'FROZEN') { label = value.reason === 'DELIVERY_REVIEW_REQUIRED' ? 'Unconfirmed' : 'Processing'; color = 'warning'; }
+    else if (value.send === 'NONE' && !value.locked && companyType === 'SEZ' && !value.reason?.includes('HISTORY')) { label = 'Not Sent'; }
+    else { label = 'Unconfirmed'; color = 'warning'; }
+  } else if (loading) {
+    label = 'Loading…'; explanation = 'Loading status evidence.';
+  }
+  if (stale) { label = 'Status Unavailable'; color = 'warning'; explanation = 'Displayed evidence is stale. Refresh status before another action.'; }
+  return <Tooltip title={explanation}><Chip label={label} size="small" color={color} variant="outlined"
+    aria-label={`${dimension === 'transaction' ? 'Transaction Status' : 'INSW Status'}: ${label}. ${explanation}`}
+    sx={{ maxWidth: '100%', height: 28, '& .MuiChip-label': { px: 1, overflow: 'visible' } }} /></Tooltip>;
+}
 
 export default function CapitalGoodsTransactionsPage() {
   const toast = useToast();
@@ -36,6 +75,13 @@ export default function CapitalGoodsTransactionsPage() {
   const [startDate, setStartDate] = useState(now.toISOString().split('T')[0]);
   const [endDate, setEndDate] = useState(now.toISOString().split('T')[0]);
   const [data, setData] = useState<CapitalGoodsTransaction[]>([]);
+  const [incomingOpen, setIncomingOpen] = useState(false);
+  const [incomingImportOpen, setIncomingImportOpen] = useState(false);
+  const company = session?.user.companyCode ?? '';
+  const incomingStatus = useReceiptStatuses(data, company);
+  const outgoingStatus = useOutgoingStatuses(data, company);
+  const listGeneration = useRef(0);
+
   const [loading, setLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [paginationModel, setPaginationModel] = useState({
@@ -46,9 +92,16 @@ export default function CapitalGoodsTransactionsPage() {
   const [addOutDialogOpen, setAddOutDialogOpen] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [editDialogOpen, setEditDialogOpen] = useState(false);
-  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [selectedTransaction, setSelectedTransaction] = useState<CapitalGoodsTransaction | null>(null);
-  const [deleting, setDeleting] = useState(false);
+  const listScope = JSON.stringify([company, startDate, endDate, paginationModel.page, paginationModel.pageSize, searchQuery]);
+  const activeListScope = useRef(listScope);
+  activeListScope.current = listScope;
+
+  const outgoingFor = (row: CapitalGoodsTransaction | null) => {
+    const t = row && outgoingTuple(row);
+    return t ? outgoingStatus.receipts.get(`${t.id}/${t.outgoing_date}/${t.reference}`) : undefined;
+  };
+  const selectedOutgoing = outgoingFor(selectedTransaction);
 
   const columns: GridColDef[] = [
     {
@@ -64,131 +117,67 @@ export default function CapitalGoodsTransactionsPage() {
       field: 'companyName',
       headerName: 'Company Name',
       flex: 1,
-      minWidth: 130,
+      minWidth: 160,
+      cellClassName: 'capital-goods-description',
     },
-    {
-      field: 'transactionType',
-      headerName: 'Type',
-      width: 70,
-    },
-    {
-      field: 'docType',
-      headerName: 'Doc Type',
-      width: 90,
-    },
-    {
-      field: 'ppkekNumber',
-      headerName: 'Nomor Pendaftaran',
-      flex: 1,
-      minWidth: 120,
-    },
-    {
-      field: 'regDate',
-      headerName: 'Reg Date',
-      width: 100,
-      valueFormatter: (value) => value ? formatDate(value) : '',
-    },
-    {
-      field: 'docNumber',
-      headerName: 'Doc Number',
-      flex: 1,
-      minWidth: 110,
-    },
-    {
-      field: 'docDate',
-      headerName: 'Doc Date',
-      width: 100,
-      valueFormatter: (value) => value ? formatDate(value) : '',
-    },
-    {
-      field: 'transactionDate',
-      headerName: 'Transaction Date',
-      width: 120,
-      valueFormatter: (value) => value ? formatDate(value) : '',
-    },
-    {
-      field: 'recipientName',
-      headerName: 'Recipient Name',
-      flex: 1,
-      minWidth: 120,
-    },
-    {
-      field: 'itemType',
-      headerName: 'Item Type',
-      width: 100,
-    },
-    {
-      field: 'itemCode',
-      headerName: 'Item Code',
-      width: 100,
-    },
-    {
-      field: 'itemName',
-      headerName: 'Item Name',
-      flex: 1,
-      minWidth: 150,
-    },
-    {
-      field: 'unit',
-      headerName: 'Unit',
-      width: 70,
-    },
-    {
-      field: 'inQty',
-      headerName: 'In',
-      width: 80,
-      type: 'number',
-      valueFormatter: (value: number) => value ? formatQty(value) : '0',
-    },
-    {
-      field: 'outQty',
-      headerName: 'Out',
-      width: 80,
-      type: 'number',
-      valueFormatter: (value: number) => value ? formatQty(value) : '0',
-    },
-    {
-      field: 'currency',
-      headerName: 'Currency',
-      width: 90,
-    },
-    {
-      field: 'valueAmount',
-      headerName: 'Value Amount',
-      width: 120,
-      type: 'number',
-      valueFormatter: (value: number) => value ? formatAmount(value) : '0',
-    },
+    { field: 'transactionDate', headerName: 'Transaction Date', width: 120,
+      valueFormatter: value => value ? formatDate(value) : '' },
+    { field: 'transactionType', headerName: 'Type', width: 70 },
+    { field: 'wmsId', headerName: 'Document Number', minWidth: 180, flex: 1 },
+    // docNumber retains its existing API/export meaning: stored evidence.
+    { field: 'docNumber', headerName: 'Evidence Number', minWidth: 140, flex: 1 },
+    { field: 'itemCode', headerName: 'Item Code', width: 110 },
+    { field: 'itemName', headerName: 'Item Name', minWidth: 180, flex: 1, cellClassName: 'capital-goods-description' },
+    { field: 'quantity', headerName: 'Quantity', width: 100, type: 'number', align: 'right', headerAlign: 'right',
+      valueGetter: (_value, row) => row.transactionType === 'IN' ? row.inQty : row.outQty,
+      valueFormatter: value => formatQty(value || 0) },
+    { field: 'unit', headerName: 'UOM', width: 70 },
+    ...(['transaction', 'insw'] as const).map(dimension => ({
+      field: `${dimension}Status`, headerName: dimension === 'transaction' ? 'Transaction Status' : 'INSW Status',
+      width: dimension === 'transaction' ? 190 : 180, sortable: false, filterable: false,
+      renderCell: ({ row }: GridRenderCellParams) => {
+        const tuple = receiptTuple(row);
+        const candidate = tuple ? incomingStatus.receipts.get(`${tuple.id}/${tuple.incoming_date}/${tuple.reference}`) : outgoingFor(row);
+        const value = candidate && String(candidate.company) === company ? candidate : undefined;
+        const key = value ? `${value.company}/${value.id}/${value.date}/${value.reference}` : '';
+        const status = row.transactionType === 'IN' ? incomingStatus : outgoingStatus;
+        return <CapitalGoodsStatusBadge dimension={dimension} value={value} companyType={outgoingStatus.companyType}
+          loading={!status.loaded && !status.error} stale={status.stale.has(key)} />;
+      },
+    })),
     {
       field: 'actions',
       headerName: 'Actions',
-      width: 100,
+      width: 330,
       sortable: false,
       filterable: false,
       align: 'center',
       headerAlign: 'center',
       renderCell: (params: GridRenderCellParams) => (
-        <Box sx={{ display: 'flex', gap: 1 }}>
-          {isAdmin && (
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'nowrap', whiteSpace: 'nowrap' }}>
+          {(() => {
+            const t = receiptTuple(params.row);
+            const value = t ? incomingStatus.receipts.get(`${t.id}/${t.incoming_date}/${t.reference}`) : undefined;
+            return value && String(value.company) === company ? <ReceiptStatus key={`${receiptKey(value)}/${value.version}`} value={value} stale={incomingStatus.stale.has(receiptKey(value))} invalidate={incomingStatus.invalidate} refresh={incomingStatus.refresh} onSuccess={() => { void fetchData(); }} /> : null;
+          })()}
+          {(() => {
+            const value = outgoingFor(params.row);
+            return value ? <OutgoingStatus key={outgoingKey(value)} value={value} stale={outgoingStatus.stale.has(outgoingKey(value))}
+              invalidate={outgoingStatus.invalidate} refresh={outgoingStatus.refresh} onEdit={() => handleEdit(params.row)} /> : null;
+          })()}
+          {isAdmin && params.row.transactionType === 'OUT' && outgoingStatus.loaded && !outgoingFor(params.row) && (
             <>
               <Tooltip title="Edit">
                 <IconButton
                   size="small"
+                  sx={{ width: 36, height: 36 }}
                   color="primary"
                   onClick={() => handleEdit(params.row)}
                 >
                   <EditIcon fontSize="small" />
                 </IconButton>
               </Tooltip>
-              <Tooltip title="Delete">
-                <IconButton
-                  size="small"
-                  color="error"
-                  onClick={() => handleDeleteClick(params.row)}
-                >
-                  <DeleteIcon fontSize="small" />
-                </IconButton>
-              </Tooltip>
+
             </>
           )}
         </Box>
@@ -197,6 +186,8 @@ export default function CapitalGoodsTransactionsPage() {
   ];
 
   const fetchData = useCallback(async () => {
+    if (activeListScope.current !== listScope) return;
+    const generation = ++listGeneration.current;
     setLoading(true);
     try {
       const params = new URLSearchParams({
@@ -214,20 +205,23 @@ export default function CapitalGoodsTransactionsPage() {
       }
 
       const result = await response.json();
+      if (generation !== listGeneration.current || activeListScope.current !== listScope) return;
       setData(result.data || []);
       setRowCount(result.pagination?.totalRecords || 0);
     } catch (error) {
+      if (generation !== listGeneration.current || activeListScope.current !== listScope) return;
       console.error('Error fetching capital goods transactions:', error);
       toast.error('Failed to load capital goods transaction data');
       setData([]);
       setRowCount(0);
     } finally {
-      setLoading(false);
+      if (generation === listGeneration.current && activeListScope.current === listScope) setLoading(false);
     }
-  }, [startDate, endDate, paginationModel.page, paginationModel.pageSize, searchQuery, toast]);
+  }, [listScope, startDate, endDate, paginationModel.page, paginationModel.pageSize, searchQuery, toast]);
 
   useEffect(() => {
     fetchData();
+    return () => { listGeneration.current++; };
   }, [fetchData]);
 
   const handleAddOut = () => {
@@ -245,41 +239,6 @@ export default function CapitalGoodsTransactionsPage() {
   const handleEdit = (transaction: CapitalGoodsTransaction) => {
     setSelectedTransaction(transaction);
     setEditDialogOpen(true);
-  };
-
-  const handleDeleteClick = (transaction: CapitalGoodsTransaction) => {
-    setSelectedTransaction(transaction);
-    setDeleteDialogOpen(true);
-  };
-
-  const handleDeleteConfirm = async () => {
-    if (!selectedTransaction) return;
-
-    setDeleting(true);
-    try {
-      const response = await fetch(`/api/customs/capital-goods-transactions/${selectedTransaction.id}`, {
-        method: 'DELETE',
-      });
-
-      if (!response.ok) {
-        throw new Error('Failed to delete transaction');
-      }
-
-      toast.success('Transaction deleted successfully');
-      setDeleteDialogOpen(false);
-      setSelectedTransaction(null);
-      fetchData();
-    } catch (error) {
-      console.error('Error deleting transaction:', error);
-      toast.error('Failed to delete transaction');
-    } finally {
-      setDeleting(false);
-    }
-  };
-
-  const handleDeleteCancel = () => {
-    setDeleteDialogOpen(false);
-    setSelectedTransaction(null);
   };
 
   const handleSearchChange = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -393,23 +352,25 @@ export default function CapitalGoodsTransactionsPage() {
           />
           <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 2 }}>
             <Stack direction="row" spacing={2}>
+              <Button variant="contained" color="success" startIcon={<AddIcon />} disabled={loading || !incomingStatus.create} onClick={() => setIncomingOpen(true)}>Add IN</Button>
               <Button
                 variant="contained"
                 color="error"
                 startIcon={<RemoveIcon />}
                 onClick={handleAddOut}
-                disabled={loading}
+                disabled={loading || !outgoingStatus.create}
               >
-                Add Out
+                Add OUT
               </Button>
+              <Button variant="outlined" color="success" startIcon={<UploadFileIcon />} disabled={loading || !incomingStatus.create} onClick={() => setIncomingImportOpen(true)}>Import IN</Button>
               <Button
-                variant="contained"
-                color="primary"
+                variant="outlined"
+                color="error"
                 startIcon={<UploadFileIcon />}
                 onClick={handleImportExcel}
-                disabled={loading}
+                disabled={loading || !outgoingStatus.create}
               >
-                Import from Excel
+                Import OUT
               </Button>
             </Stack>
             <ExportButtons
@@ -421,7 +382,9 @@ export default function CapitalGoodsTransactionsPage() {
         </Stack>
       }
     >
-      <Box sx={{ width: '100%', mt: 3 }}>
+      {incomingStatus.error && <Alert severity="error">{incomingStatus.error}</Alert>}
+      {outgoingStatus.error && <Alert severity="error">{outgoingStatus.error}</Alert>}
+      <Box sx={{ width: '100%', minWidth: 0, maxWidth: '100%', overflowX: 'auto', mt: 3 }}>
         <Box sx={{ display: 'flex', justifyContent: 'flex-end', mb: 3, px: 3 }}>
           <TextField
             placeholder="Search transactions..."
@@ -439,6 +402,9 @@ export default function CapitalGoodsTransactionsPage() {
           />
         </Box>
         <DataGrid
+          density="standard"
+          getRowHeight={() => 'auto'}
+          getEstimatedRowHeight={() => 56}
           rows={data}
           columns={columns}
           paginationModel={paginationModel}
@@ -453,7 +419,14 @@ export default function CapitalGoodsTransactionsPage() {
             '& .MuiDataGrid-cell': {
               borderRight: '1px solid',
               borderColor: 'divider',
+              display: 'flex',
+              alignItems: 'center',
+              py: 1.25,
+              minHeight: 56,
             },
+            '& .MuiDataGrid-cell--textRight': { justifyContent: 'flex-end' },
+            '& .capital-goods-description': { whiteSpace: 'normal', overflowWrap: 'anywhere', lineHeight: 1.5 },
+            '& .MuiDataGrid-columnHeaderTitle': { whiteSpace: 'normal', lineHeight: 1.3 },
             '& .MuiDataGrid-columnHeaders': {
               backgroundColor: 'primary.main',
               color: 'white',
@@ -487,6 +460,8 @@ export default function CapitalGoodsTransactionsPage() {
         />
       </Box>
 
+      <ReceiptDialog open={incomingOpen} onClose={() => setIncomingOpen(false)} onSuccess={handleDialogSuccess} />
+      <IncomingImportDialog open={incomingImportOpen} onClose={() => setIncomingImportOpen(false)} onSuccess={handleDialogSuccess} />
       <AddOutCapitalGoodsDialog
         open={addOutDialogOpen}
         onClose={() => setAddOutDialogOpen(false)}
@@ -505,6 +480,7 @@ export default function CapitalGoodsTransactionsPage() {
       <EditCapitalGoodsTransactionDialog
         open={editDialogOpen}
         transaction={selectedTransaction}
+        managed={selectedOutgoing}
         onClose={() => {
           setEditDialogOpen(false);
           setSelectedTransaction(null);
@@ -512,33 +488,7 @@ export default function CapitalGoodsTransactionsPage() {
         onSuccess={handleDialogSuccess}
       />
 
-      <Dialog
-        open={deleteDialogOpen}
-        onClose={handleDeleteCancel}
-      >
-        <DialogTitle>Confirm Delete</DialogTitle>
-        <DialogContent>
-          <DialogContentText>
-            Are you sure you want to delete this capital goods transaction?
-            {selectedTransaction && (
-              <>
-                <br /><br />
-                <strong>Doc Number:</strong> {selectedTransaction.docNumber}<br />
-                <strong>Item:</strong> {selectedTransaction.itemName}<br />
-                <strong>Type:</strong> {selectedTransaction.transactionType}
-              </>
-            )}
-          </DialogContentText>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={handleDeleteCancel} disabled={deleting}>
-            Cancel
-          </Button>
-          <Button onClick={handleDeleteConfirm} color="error" variant="contained" disabled={deleting}>
-            {deleting ? 'Deleting...' : 'Delete'}
-          </Button>
-        </DialogActions>
-      </Dialog>
+
     </ReportLayout>
   );
 }

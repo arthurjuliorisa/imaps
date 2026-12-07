@@ -1,7 +1,7 @@
 import { MissingInswUomMappingError } from '../insw-uom-mapping-error';
 import { format } from 'date-fns';
 import { normalizeINSWRetrievalParams } from '@/lib/utils/insw-retrieval-params';
-import type { PrismaClient } from '@prisma/client';
+import type { Prisma, PrismaClient } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import { logger } from '@/lib/utils/logger';
 import {
@@ -63,7 +63,7 @@ export class INSWIntegrationService {
     apiKey: string,
     uniqueKey: string,
     useTestMode: boolean = true,
-    private readonly incomingDatabase: PrismaClient = prisma
+    private readonly incomingDatabase: PrismaClient | Prisma.TransactionClient = prisma
   ) {
     this.repository = new INSWIntegrationRepository(incomingDatabase);
     this.apiHeaders = {
@@ -383,11 +383,13 @@ export class INSWIntegrationService {
 
   async convertPemasukanToINSW(
     companyCode: number,
-    ids: number[]
+    ids: number[],
+    incomingDate?: string
   ): Promise<INSWTransaksiPayload> {
     const data = await this.repository.getLaporanPemasukanByIds(
       companyCode,
-      ids
+      ids,
+      incomingDate
     );
 
     if (data.length === 0) {
@@ -714,11 +716,13 @@ export class INSWIntegrationService {
 
   async convertCapitalGoodsOutToINSWByWmsIds(
     companyCode: number,
-    wmsIds: string[]
+    wmsIds: string[],
+    source?: { id: number; date: string }
   ): Promise<INSWTransaksiPayload> {
     const data = await this.repository.getLaporanPengeluaranByWmsIds(
       companyCode,
-      wmsIds
+      wmsIds,
+      source
     );
 
     if (data.length === 0) {

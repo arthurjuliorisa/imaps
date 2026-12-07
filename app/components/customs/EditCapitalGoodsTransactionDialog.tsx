@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Dialog,
   DialogTitle,
@@ -24,6 +24,7 @@ import dayjs, { Dayjs } from 'dayjs';
 import { Save, Close } from '@mui/icons-material';
 import { useToast } from '@/app/components/ToastProvider';
 import { formatQty } from '@/lib/utils/format';
+import type { OutgoingDTO } from '@/lib/capital-goods-outgoing/contracts';
 import type { CapitalGoodsTransaction } from '@/types/transaction';
 
 interface FormData {
@@ -31,6 +32,7 @@ interface FormData {
   qty: number;
   currency: string;
   amount: number;
+  outgoingEvidenceNumber: string;
   recipientName: string;
   remarks: string;
   ppkekNumber: string;
@@ -49,6 +51,7 @@ interface EditCapitalGoodsTransactionDialogProps {
   transaction: CapitalGoodsTransaction | null;
   onClose: () => void;
   onSuccess: () => void;
+  managed?: OutgoingDTO;
 }
 
 const CURRENCIES = ['USD', 'IDR', 'CNY', 'EUR', 'JPY'];
@@ -59,7 +62,9 @@ export function EditCapitalGoodsTransactionDialog({
   transaction,
   onClose,
   onSuccess,
+  managed,
 }: EditCapitalGoodsTransactionDialogProps) {
+  const submitting = useRef(false);
   const theme = useTheme();
   const toast = useToast();
   const [loading, setLoading] = useState(false);
@@ -68,6 +73,7 @@ export function EditCapitalGoodsTransactionDialog({
     qty: 0,
     currency: 'USD',
     amount: 0,
+    outgoingEvidenceNumber: '',
     recipientName: '',
     remarks: '',
     ppkekNumber: '',
@@ -89,6 +95,7 @@ export function EditCapitalGoodsTransactionDialog({
         qty: qty,
         currency: transaction.currency || 'USD',
         amount: transaction.valueAmount || 0,
+        outgoingEvidenceNumber: managed?.document.outgoing_evidence_number ?? transaction.docNumber ?? '',
         recipientName: transaction.recipientName || '',
         remarks: transaction.remarks || '',
         ppkekNumber: transaction.ppkekNumber || '',
@@ -99,13 +106,13 @@ export function EditCapitalGoodsTransactionDialog({
       setErrors({});
       setStockCheckResult(null);
     }
-  }, [transaction, open]);
+  }, [transaction, open, managed]);
 
   /**
    * Pre-check stock availability when qty changes
    */
   const checkStockAvailabilityFn = async () => {
-    if (!transaction || !formData.qty || formData.qty <= 0) {
+    if (managed || !transaction || !formData.qty || formData.qty <= 0) {
       setStockCheckResult(null);
       return;
     }
@@ -171,7 +178,7 @@ export function EditCapitalGoodsTransactionDialog({
     }, 500);
 
     return () => clearTimeout(timer);
-  }, [formData.qty]);
+  }, [formData.qty, managed]);
 
   const validateForm = (): boolean => {
     const newErrors: Partial<Record<keyof FormData, string>> = {};
@@ -198,15 +205,20 @@ export function EditCapitalGoodsTransactionDialog({
       newErrors.recipientName = 'Recipient name is required';
     }
 
+    if (managed && (!formData.outgoingEvidenceNumber.trim() || formData.outgoingEvidenceNumber.trim().length > 50 || /[\x00-\x1f\x7f]/.test(formData.outgoingEvidenceNumber.trim()))) {
+      newErrors.outgoingEvidenceNumber = 'Evidence number is required, must not exceed 50 characters and must contain no control characters.';
+    }
     setErrors(newErrors);
     return Object.keys(newErrors).length === 0;
   };
 
   const handleSubmit = async () => {
+    if (submitting.current) return;
     if (!validateForm() || !transaction) {
       return;
     }
 
+    submitting.current = true;
     setLoading(true);
     try {
       const response = await fetch(`/api/customs/capital-goods-transactions/${transaction.id}`, {
@@ -215,6 +227,7 @@ export function EditCapitalGoodsTransactionDialog({
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
+          ...(managed ? { outgoing_date: managed.date, reference: managed.reference, version: managed.version, itemId: transaction.sourceItemId, outgoingEvidenceNumber: formData.outgoingEvidenceNumber.trim() } : {}),
           docDate: formData.date?.toISOString(),
           qty: formData.qty,
           currency: formData.currency,
@@ -239,6 +252,7 @@ export function EditCapitalGoodsTransactionDialog({
       console.error('Error updating transaction:', error);
       toast.error(error instanceof Error ? error.message : 'Failed to update transaction');
     } finally {
+      submitting.current = false;
       setLoading(false);
     }
   };
@@ -265,6 +279,12 @@ export function EditCapitalGoodsTransactionDialog({
           </Alert>
 
           <Stack spacing={2} sx={{ mt: 2 }}>
+            <TextField label="Document Number" value={managed?.reference ?? transaction.wmsId ?? ''} disabled fullWidth />
+            <TextField label="Evidence Number" value={formData.outgoingEvidenceNumber} required={!!managed}
+              disabled={loading || !managed || !managed.actions.edit || managed.locked}
+              onChange={e => setFormData({ ...formData, outgoingEvidenceNumber: e.target.value })}
+              error={!!errors.outgoingEvidenceNumber} helperText={errors.outgoingEvidenceNumber || (managed ? 'Applies to the entire document.' : '')} fullWidth />
+            {managed && <TextField label="Invoice Number" value={managed.document.invoice_number} disabled fullWidth />}
             <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 2 }}>
               <TextField
                 label="Transaction Type"

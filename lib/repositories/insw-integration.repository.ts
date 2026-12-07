@@ -106,10 +106,11 @@ export interface ProductionOutputData {
 }
 
 export class INSWIntegrationRepository {
-  constructor(private readonly incomingDatabase: PrismaClient = prisma) {}
+  constructor(private readonly incomingDatabase: PrismaClient | Prisma.TransactionClient = prisma) {}
   async getLaporanPemasukanByIds(
     companyCode: number,
-    ids: number[]
+    ids: number[],
+    incomingDate?: string
   ): Promise<LaporanPemasukanView[]> {
     if (ids.length === 0) {
       return [];
@@ -136,14 +137,15 @@ export class INSWIntegrationRepository {
         value_amount
       FROM vw_laporan_pemasukan
       WHERE company_code = $1
-        AND id = ANY($2::int[])
+        AND id = ANY($2::int[])${incomingDate === undefined ? '' : '\n        AND doc_date = $3::date'}
       ORDER BY doc_date, id
     `;
 
     const result = await this.incomingDatabase.$queryRawUnsafe<LaporanPemasukanView[]>(
       query,
       companyCode,
-      ids
+      ids,
+      ...(incomingDate === undefined ? [] : [incomingDate])
     );
 
     return result;
@@ -193,7 +195,8 @@ export class INSWIntegrationRepository {
 
   async getLaporanPengeluaranByWmsIds(
     companyCode: number,
-    wmsIds: string[]
+    wmsIds: string[],
+    source?: { id: number; date: string }
   ): Promise<LaporanPengeluaranView[]> {
     if (wmsIds.length === 0) {
       return [];
@@ -221,13 +224,15 @@ export class INSWIntegrationRepository {
       FROM vw_laporan_pengeluaran
       WHERE company_code = $1
         AND wms_id = ANY($2::text[])
+        ${source ? 'AND id = $3 AND doc_date = $4::date' : ''}
       ORDER BY doc_date, id
     `;
 
-    const result = await prisma.$queryRawUnsafe<LaporanPengeluaranView[]>(
+    const result = await (source ? this.incomingDatabase : prisma).$queryRawUnsafe<LaporanPengeluaranView[]>(
       query,
       companyCode,
-      wmsIds
+      wmsIds,
+      ...(source ? [source.id, source.date] : [])
     );
 
     return result;

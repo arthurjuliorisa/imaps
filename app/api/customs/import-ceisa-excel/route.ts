@@ -1,3 +1,7 @@
+import { planOutgoingStock, refreshOutgoingStock } from '@/lib/capital-goods-outgoing/stock';
+import { allocateOutgoingReference } from '@/lib/capital-goods-outgoing/reference';
+import { authorize, errorResponse, ReceiptError, type Actor } from '@/lib/capital-goods-outgoing/contracts';
+import { assertSaveKey, registerOutgoing, localWorkflow } from '@/lib/capital-goods-outgoing/repository';
 import { normalizeDocumentNumber, selectScrapDocumentNumber, ScrapDocumentNumberError, scrapNumberError } from '@/lib/scrap-document-number';
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
@@ -214,6 +218,7 @@ function aggregateScrapItemsByStockIdentity(
  * @returns Summary of imported transactions
  */
 export async function POST(request: Request) {
+  let managed = false;
   try {
     // Check authentication
     const authCheck = await checkAuth();
@@ -236,6 +241,14 @@ export async function POST(request: Request) {
     const transactionType = formData.get('transactionType') as string;
     const direction = formData.get('direction') as string;
     const itemType = formData.get('itemType') as string | null;
+    managed = transactionType === 'CAPITAL_GOODS' && direction === 'OUT' && formData.get('workflow') === localWorkflow;
+    const actor = managed ? await authorize(request, 'create') : undefined;
+    const saveKey = managed ? formData.get('saveKey') : undefined;
+    if (managed) {
+      if (actor!.company !== companyCode) throw new ReceiptError('FORBIDDEN', 403);
+      const company = await prisma.companies.findUnique({ where: { code: companyCode } });
+      if (!company || company.status !== 'ACTIVE' || company.deleted_at || !['BZ', 'SEZ'].includes(company.company_type ?? '')) return NextResponse.json({ message: 'Active BZ/SEZ company required' }, { status: 403 });
+    }
 
     if (!file) {
       return NextResponse.json(
@@ -386,7 +399,8 @@ export async function POST(request: Request) {
         validatedRequest.direction,
         docDate,
         regDate,
-        itemType as string
+        itemType as string,
+        actor, saveKey
       );
       result = txResult.result;
       snapshotItems = txResult.snapshotItems;
@@ -478,6 +492,8 @@ export async function POST(request: Request) {
     );
 
   } catch (error: any) {
+    if (error instanceof ReceiptError) return errorResponse(error);
+    if (managed && ['P2034', 'P2002'].includes(error.code)) return errorResponse(error);
     console.error('[API Error] Failed to import Ceisa Excel:', error);
 
     const numberError = scrapNumberError(error);
@@ -819,12 +835,14 @@ async function importCapitalGoodsTransactions(
   direction: string,
   docDate: Date,
   regDate: Date,
-  itemType: string
+  itemType: string,
+  actor?: Actor, saveKey?: unknown
 ): Promise<{ result: any; snapshotItems: Array<{ itemType: string; itemCode: string; itemName: string; uom: string }> }> {
   const snapshotItems: Array<{ itemType: string; itemCode: string; itemName: string; uom: string }> = [];
 
   const result = await prisma.$transaction(async (tx) => {
-    const wmsId = generateWmsId('CAPITAL', direction);
+    const key = actor ? await assertSaveKey(tx, companyCode, saveKey) : undefined;
+    const wmsId = actor ? await allocateOutgoingReference(tx, companyCode, docDate) : generateWmsId('CAPITAL', direction);
     const importedItems: any[] = [];
 
     if (direction === 'IN') {
@@ -832,29 +850,34 @@ async function importCapitalGoodsTransactions(
       // Only outgoing capital goods transactions are available
       throw new Error('Capital goods incoming transactions are not supported. Only outgoing transactions are available.');
     } else {
-      // Aggregate items by itemCode to handle multiple rows with same item code
-      const aggregatedItems = aggregateItemsByCode(data.items);
+      // Managed validation groups exact stock identities; legacy grouping stays unchanged.
+      const stockPlan = actor ? await planOutgoingStock(tx, companyCode, data.items.map(item => ({
+        itemType, itemCode: item.itemCode, itemName: item.itemName, uom: item.unit, date: docDate, deduction: item.quantity,
+      }))) : [];
+      if (!actor) {
+        const aggregatedItems = aggregateItemsByCode(data.items);
 
-      // Validate stock availability for all items as of transaction date (all-or-nothing)
-      // ✅ Now validates TOTAL qty across all rows with same itemCode
-      const itemsToValidate = Array.from(aggregatedItems.entries()).map(([itemCode, item]) => ({
-        itemCode,
-        itemType: itemType,
-        qtyRequested: item.totalQty,
-      }));
+        // Validate stock availability for all items as of transaction date (all-or-nothing)
+        // ✅ Now validates TOTAL qty across all rows with same itemCode
+        const itemsToValidate = Array.from(aggregatedItems.entries()).map(([itemCode, item]) => ({
+          itemCode,
+          itemType: itemType,
+          qtyRequested: item.totalQty,
+        }));
 
-      const stockValidation = await checkBatchStockAvailability(
-        companyCode,
-        itemsToValidate,
-        docDate  // ✅ Pass transaction date for historical stock validation
-      );
+        const stockValidation = await checkBatchStockAvailability(
+          companyCode,
+          itemsToValidate,
+          docDate  // ✅ Pass transaction date for historical stock validation
+        );
 
-      if (!stockValidation.allAvailable) {
-        const insufficientItems = stockValidation.results
-          .filter(r => !r.available)
-          .map(r => `${r.itemCode}: stock pada ${docDate.toLocaleDateString('en-US')} adalah ${r.currentStock}, diminta ${r.qtyRequested}`);
+        if (!stockValidation.allAvailable) {
+          const insufficientItems = stockValidation.results
+            .filter(r => !r.available)
+            .map(r => `${r.itemCode}: stock pada ${docDate.toLocaleDateString('en-US')} adalah ${r.currentStock}, diminta ${r.qtyRequested}`);
 
-        throw new Error(`Import ditolak: stock tidak mencukupi pada tanggal ${docDate.toLocaleDateString('en-US')} untuk item berikut: ${insufficientItems.join('; ')}`);
+          throw new Error(`Import ditolak: stock tidak mencukupi pada tanggal ${docDate.toLocaleDateString('en-US')} untuk item berikut: ${insufficientItems.join('; ')}`);
+        }
       }
 
       // Create outgoing_goods record for capital goods
@@ -874,6 +897,8 @@ async function importCapitalGoodsTransactions(
           timestamp: new Date(),
         },
       });
+
+      if (actor && key) await registerOutgoing(tx, actor, { company: companyCode, id: outgoingGood.id, date: docDate.toISOString().slice(0, 10), reference: wmsId }, key);
 
       // Prepare all outgoing_good_items data
       const outgoingGoodItemsData = data.items.map(item => ({
@@ -896,7 +921,8 @@ async function importCapitalGoodsTransactions(
         data: outgoingGoodItemsData,
       });
 
-      // Collect snapshot items for direct calculation
+      // Collect snapshot items with the existing itemCode grouping in linear time.
+      const snapshotCodes = new Set<string>();
       data.items.forEach(item => {
         importedItems.push({
           itemCode: item.itemCode,
@@ -905,7 +931,8 @@ async function importCapitalGoodsTransactions(
           quantity: item.quantity,
         });
         // Add to snapshot items if not already added (for aggregated items)
-        if (!snapshotItems.some(s => s.itemCode === item.itemCode)) {
+        if (!actor && !snapshotCodes.has(item.itemCode)) {
+          snapshotCodes.add(item.itemCode);
           snapshotItems.push({
             itemType: itemType,
             itemCode: item.itemCode,
@@ -914,6 +941,8 @@ async function importCapitalGoodsTransactions(
           });
         }
       });
+
+      if (actor) await refreshOutgoingStock(tx, companyCode, stockPlan);
 
       return {
         wmsId,

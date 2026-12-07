@@ -13,10 +13,8 @@ export interface OperationalFilters {
   date_from?: string; date_to?: string; limit: number; offset: number;
 }
 
-/** Two queries at any page size: bounded history/pending page then batched
- * latest identity/attempt lookup. Never select frozen payloads or responses.
- */
-export async function operationalLogPage(db: PrismaClient, filters: OperationalFilters) {
+/** Bounded history/pending page with an exact count. Omit payloads and responses. */
+export async function operationalLogRows(db: PrismaClient, filters: OperationalFilters) {
   const from = filters.date_from ? new Date(`${filters.date_from}T00:00:00`) : null;
   const to = filters.date_to ? new Date(`${filters.date_to}T00:00:00`) : null;
   if (to) to.setDate(to.getDate() + 1);
@@ -58,9 +56,13 @@ export async function operationalLogPage(db: PrismaClient, filters: OperationalF
     ) SELECT (SELECT count(*)::integer FROM filtered) AS total,
       COALESCE((SELECT jsonb_agg(p ORDER BY p.created_at DESC, p.id DESC) FROM
         (SELECT * FROM filtered ORDER BY created_at DESC, id DESC LIMIT ${filters.limit} OFFSET ${filters.offset}) p), '[]'::jsonb) AS logs`);
-  const logs = page.logs;
+  return page;
+}
+
+export async function operationalLogPage(db: PrismaClient, filters: OperationalFilters) {
+  const { logs, total } = await operationalLogRows(db, filters);
   const states = await currentQueueStates(db, filters.company_code, logs.flatMap(l => l.queue_id ? [l.queue_id] : []));
-  return { total: page.total, logs: logs.map(log => ({ ...log, current_queue: log.queue_id ? states.get(log.queue_id) ?? null : null })) };
+  return { total, logs: logs.map(log => ({ ...log, current_queue: log.queue_id ? states.get(log.queue_id) ?? null : null })) };
 }
 
 /** A page's original cycles are joined to their latest successor in one batch. */

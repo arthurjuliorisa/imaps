@@ -85,7 +85,7 @@ const approvedQueueStatements: Record<string, string[]> = {
   'app/api/insw/queue-settings/worker-recovery/route.ts': ["import { workerRecoveryRequest } from '@/lib/insw-queue/worker-recovery-http';"],
   'app/(authenticated)/insw/queue-settings/QueueSettings.tsx': ["import type { intervalProjection } from '@/lib/insw-queue/interval-settings';"],
   'app/api/insw/queue-settings/route.ts': ["import { intervalSettingsRequest } from '@/lib/insw-queue/interval-settings-http';"],
-  'app/api/insw/logs/route.ts': ["import { operationalLogPage } from '@/lib/insw-queue/operational-logs';"],
+  'app/api/insw/logs/route.ts': ["import { operationalLogRows, currentQueueStates } from '@/lib/insw-queue/operational-logs';"],
   'app/api/insw/logs/[id]/route.ts': [
     "import { attemptHistory } from '@/lib/insw-queue/attempt-history';",
     "import { currentQueueStates } from '@/lib/insw-queue/operational-logs';",

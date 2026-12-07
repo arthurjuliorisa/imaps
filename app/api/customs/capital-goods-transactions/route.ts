@@ -71,6 +71,14 @@ export async function GET(request: Request) {
 
     const offset = (page - 1) * pageSize;
 
+    // Document columns are PostgreSQL DATE. Keep calendar strings as DATE parameters,
+    // avoiding implicit DATE/timestamptz comparison in the database session timezone.
+    for (const value of [startDate, endDate]) {
+      if (value && (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value)) {
+        return NextResponse.json({ message: 'Use a valid YYYY-MM-DD document date.' }, { status: 400 });
+      }
+    }
+
     // Build date filter conditions
     let dateFilterIncoming = '';
     let dateFilterOutgoing = '';
@@ -111,18 +119,16 @@ export async function GET(request: Request) {
     }
 
     if (startDate) {
-      const startDateObj = new Date(startDate);
-      dateFilterIncoming += ` AND ig.incoming_date >= $${paramIndex}`;
-      dateFilterOutgoing += ` AND og.outgoing_date >= $${paramIndex}`;
-      params.push(startDateObj);
+      dateFilterIncoming += ` AND ig.incoming_date >= $${paramIndex}::date`;
+      dateFilterOutgoing += ` AND og.outgoing_date >= $${paramIndex}::date`;
+      params.push(startDate);
       paramIndex++;
     }
 
     if (endDate) {
-      const endDateObj = new Date(endDate);
-      dateFilterIncoming += ` AND ig.incoming_date <= $${paramIndex}`;
-      dateFilterOutgoing += ` AND og.outgoing_date <= $${paramIndex}`;
-      params.push(endDateObj);
+      dateFilterIncoming += ` AND ig.incoming_date <= $${paramIndex}::date`;
+      dateFilterOutgoing += ` AND og.outgoing_date <= $${paramIndex}::date`;
+      params.push(endDate);
       paramIndex++;
     }
 
@@ -173,6 +179,7 @@ export async function GET(request: Request) {
         -- Capital Goods IN from incoming_goods
         SELECT
           ig.id,
+          igi.id AS source_item_id,
           ig.wms_id,
           ig.company_code,
           c.name as company_name,
@@ -212,6 +219,7 @@ export async function GET(request: Request) {
         -- Capital Goods OUT from outgoing_goods
         SELECT
           og.id,
+          ogi.id AS source_item_id,
           og.wms_id,
           og.company_code,
           c.name as company_name,
@@ -261,6 +269,7 @@ export async function GET(request: Request) {
       no: offset + index + 1,
       id: `${row.transaction_type}-${row.id}-${row.item_code}-${offset + index}`,
       wmsId: row.wms_id,
+      sourceItemId: row.source_item_id,
       companyCode: row.company_code,
       companyName: row.company_name,
       transactionType: row.transaction_type,
