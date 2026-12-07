@@ -1,6 +1,7 @@
 import type { Session } from 'next-auth';
 import { checkAuth } from '../api-auth';
 import { resolveMenuGrants } from '../menu-auth';
+import { getAllowedOrigins } from '../security/request-origin';
 import { fail, type Actor, type Grants } from './contracts';
 export type Action = 'view' | 'create' | 'edit' | 'submit' | 'send';
 export function allowed(g: Grants, action: Action): boolean {
@@ -17,7 +18,16 @@ export function assertGate(company: number, send = false) {
 }
 export function assertOrigin(request: Request) {
   const origin = request.headers.get('origin');
-  if (!origin || origin !== new URL(request.url).origin || request.headers.get('sec-fetch-site') === 'cross-site') fail('INVALID_ORIGIN', 403);
+  if (!origin || request.headers.get('sec-fetch-site') === 'cross-site') fail('INVALID_ORIGIN', 403);
+  try {
+    // Match Resolve/Cleanup/Recovery: only configured, serialized HTTP(S) origins
+    // establish trust, independently of the internal URL or proxy headers.
+    const parsed = new URL(origin);
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.origin !== origin) fail('INVALID_ORIGIN', 403);
+    if (getAllowedOrigins().has(origin)) return;
+    if (process.env.NEXTAUTH_URL && origin === new URL(process.env.NEXTAUTH_URL).origin) return;
+  } catch { fail('INVALID_ORIGIN', 403); }
+  fail('INVALID_ORIGIN', 403);
 }
 export async function authorize(request: Request, action: Action): Promise<Actor> {
   if (request.method !== 'GET') assertOrigin(request);
