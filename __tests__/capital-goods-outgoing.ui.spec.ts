@@ -294,3 +294,95 @@ test('company-type presentation is scoped to the loaded batch and clears on comp
     assert.equal(render().companyType, undefined); assert.ok(render().error);
   } finally { global.fetch = original; h.unmount(); }
 });
+
+
+// Missing-native capability regression: execute the real helper and mounted forms.
+async function withBrowserCrypto(crypto: unknown, run: () => void | Promise<void>) {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  Object.defineProperty(globalThis, 'crypto', { configurable: true, value: crypto });
+  try { await run(); }
+  finally {
+    if (descriptor) Object.defineProperty(globalThis, 'crypto', descriptor);
+    else Reflect.deleteProperty(globalThis, 'crypto');
+  }
+}
+
+test('browser UUID prefers bound native, falls back to bound secure bytes with v4 bits, and never mutates Crypto', async () => {
+  const { browserRandomUUID } = require('../lib/utils/browser-uuid');
+  let calls = 0;
+  const crypto = Object.freeze({ getRandomValues(bytes: Uint8Array) {
+    assert.equal(this, crypto); assert.equal(bytes.length, 16);
+    bytes.fill(calls++ === 0 ? 0 : 255); return bytes;
+  } });
+  await withBrowserCrypto(crypto, () => {
+    const before = Object.getOwnPropertyDescriptors(crypto);
+    assert.equal(browserRandomUUID(), '00000000-0000-4000-8000-000000000000');
+    assert.equal(browserRandomUUID(), 'ffffffff-ffff-4fff-bfff-ffffffffffff');
+    assert.equal(globalThis.crypto, crypto);
+    assert.deepEqual(Object.getOwnPropertyDescriptors(crypto), before);
+  });
+  const native = Object.freeze({ randomUUID() { assert.equal(this, native); return 'native-uuid'; },
+    getRandomValues() { throw Error('native must be preferred'); } });
+  await withBrowserCrypto(native, () => assert.equal(browserRandomUUID(), 'native-uuid'));
+  for (const unavailable of [undefined, {}, { randomUUID: 'not callable' }]) {
+    await withBrowserCrypto(unavailable, () => assert.throws(browserRandomUUID, /Secure random generation is unavailable/));
+  }
+});
+
+for (const file of ['AddOutCapitalGoodsDialog', 'ImportCeisaExcelDialog']) {
+  test(`${file}: HTTP fallback key survives renders, pending double click and retry; reopen renews; missing randomness blocks Save`, async () => {
+    let generations = 0;
+    const crypto: any = { getRandomValues(bytes: Uint8Array) { assert.equal(this, crypto); bytes.fill(++generations); return bytes; } };
+    await withBrowserCrypto(crypto, async () => {
+      const h = managedForm(file); const original = global.fetch; const originalError = console.error;
+      const calls: any[] = []; let command = deferred(); let successes = 0; let closes = 0;
+      const props = { open: false, transactionType: 'CAPITAL_GOODS', defaultDirection: 'OUT', allowDirectionChange: false,
+        onClose() { closes++; }, onSuccess() { successes++; } };
+      const render = () => h.render(() => h.exports[file](props));
+      const label = file === 'AddOutCapitalGoodsDialog' ? 'Save Entry' : 'Import';
+      global.fetch = (async (url: any, init: any) => {
+        if (String(url).includes('/master/')) return Response.json([]);
+        calls.push({ url: String(url), body: init.body instanceof FormData ? Object.fromEntries(init.body.entries()) : JSON.parse(init.body) });
+        return command.promise;
+      }) as typeof fetch;
+      console.error = () => {}; // Expected synthetic response failures only.
+      const fill = () => {
+        if (file === 'ImportCeisaExcelDialog') {
+          nodes(render()).find(n => n.type === 'input' && n.props.type === 'file').props.onChange({ target: { files: [new File(['offline'], 'offline.xlsx')] } });
+        } else {
+          nodes(render()).find(n => n.type === 'Autocomplete' && n.props.getOptionLabel).props.onChange(null, { itemCode: 'A', itemName: 'Item', itemType: 'HIBE-T', uom: 'EA' });
+          for (const [label, value] of [['Quantity', '1'], ['Recipient Name', 'Recipient'], ['PPKEK Number', 'PP'], ['Evidence Number', 'EV']]) {
+            field(render(), label).props.onChange({ target: { value } });
+          }
+          nodes(render()).find(n => n.type === 'DatePicker' && n.props.label === 'Registration Date').props.onChange(require('dayjs')());
+        }
+      };
+      try {
+        render(); assert.equal(generations, 0);
+        props.open = true; render(); await tick(); fill(); render(); render();
+        assert.equal(generations, 1);
+        const save = button(render(), label).props.onClick;
+        const first = save(); await save(); assert.equal(calls.length, 1);
+        assert.match(calls[0].body.saveKey, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+        assert.equal(calls[0].body.workflow, 'LOCAL_CAPITAL_GOODS_OUT_V1');
+        assert.equal(calls[0].url, file === 'AddOutCapitalGoodsDialog' ? '/api/customs/capital-goods-transactions/out' : '/api/customs/import-ceisa-excel');
+        command.resolve(Response.json({ message: 'offline rejection' }, { status: 400 })); await first;
+        assert.equal(successes, 0); assert.equal(closes, 0);
+        command = deferred(); const retry = button(render(), label).props.onClick();
+        assert.deepEqual(calls[1].body, calls[0].body); assert.equal(generations, 1);
+        command.resolve(Response.json({ data: { wmsId: 'FO-offline', itemCount: 1 } })); await retry;
+        assert.equal(successes, 1); assert.equal(closes, 1);
+        props.open = false; render(); props.open = true; render(); await tick(); fill();
+        assert.equal(generations, 2);
+        command = deferred(); const reopened = button(render(), label).props.onClick();
+        assert.notEqual(calls[2].body.saveKey, calls[0].body.saveKey);
+        command.resolve(Response.json({ message: 'offline rejection' }, { status: 400 })); await reopened;
+        props.open = false; render(); delete crypto.getRandomValues;
+        props.open = true; render(); await tick(); fill();
+        await button(render(), label).props.onClick();
+        assert.equal(calls.length, 3); // A previous session's key must not be reused.
+        assert.ok(h.messages.some(message => message.includes('Secure random generation is unavailable')));
+      } finally { global.fetch = original; console.error = originalError; h.unmount(); }
+    });
+  });
+}

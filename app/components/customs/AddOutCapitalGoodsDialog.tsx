@@ -24,6 +24,7 @@ import { AdapterDayjs } from '@mui/x-date-pickers/AdapterDayjs';
 import dayjs, { Dayjs } from 'dayjs';
 import { Save, Close } from '@mui/icons-material';
 import { useToast } from '@/app/components/ToastProvider';
+import { browserRandomUUID } from '@/lib/utils/browser-uuid';
 
 interface CapitalGoodsItem {
   id: number;
@@ -99,7 +100,12 @@ export function AddOutCapitalGoodsDialog({
   // Fetch capital goods items from master
   useEffect(() => {
     if (open) {
-      saveKey.current = crypto.randomUUID();
+      saveKey.current = '';
+      try {
+        saveKey.current = browserRandomUUID();
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : 'Failed to initialize save key');
+      }
       fetchCapitalGoodsItems();
     }
   }, [open]);
@@ -214,6 +220,7 @@ export function AddOutCapitalGoodsDialog({
     submitting.current = true;
     setLoading(true);
     try {
+      if (!saveKey.current) throw new Error('Save key unavailable. Please close and reopen the dialog before saving.');
       const response = await fetch('/api/customs/capital-goods-transactions/out', {
         method: 'POST',
         headers: {

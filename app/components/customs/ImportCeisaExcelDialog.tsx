@@ -30,6 +30,7 @@ import {
   Error as ErrorIcon,
 } from '@mui/icons-material';
 import { useToast } from '@/app/components/ToastProvider';
+import { browserRandomUUID } from '@/lib/utils/browser-uuid';
 
 interface ImportCeisaExcelDialogProps {
   open: boolean;
@@ -70,7 +71,16 @@ export function ImportCeisaExcelDialog({
   const toast = useToast();
   const saveKey = useRef('');
   const submitting = useRef(false);
-  useEffect(() => { if (open) saveKey.current = crypto.randomUUID(); }, [open]);
+  useEffect(() => {
+    if (open) {
+      saveKey.current = '';
+      try {
+        saveKey.current = browserRandomUUID();
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : 'Failed to initialize save key');
+      }
+    }
+  }, [open]);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -139,6 +149,7 @@ export function ImportCeisaExcelDialog({
       formData.append('transactionType', transactionType);
       formData.append('direction', direction);
       if (transactionType === 'CAPITAL_GOODS' && direction === 'OUT') {
+        if (!saveKey.current) throw new Error('Save key unavailable. Please close and reopen the dialog before importing.');
         formData.append('workflow', 'LOCAL_CAPITAL_GOODS_OUT_V1');
         formData.append('saveKey', saveKey.current);
       }
