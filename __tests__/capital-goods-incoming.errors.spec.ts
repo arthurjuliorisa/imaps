@@ -21,6 +21,18 @@ test('validation retains stable codes and adds only known field/item context', a
   assert.match(requestMessage(await readResult(response, 'edit').catch(e => e), 'edit'), /version changed/i);
   assert.match(errorMessage('submit', 'SUBMIT_NOT_ALLOWED'), /must not be submitted again/);
 });
+test('backdated receipts pass; a future date and a half-filled invoice pair fail with separate codes', () => {
+  assert.equal(validateReceipt({ ...raw, wms_id: 'FI-1310-261117-001', incoming_date: '2026-11-17' }, 1310, '2026-12-12').incoming_date, '2026-11-17');
+  assert.throws(() => validateReceipt(raw, 1310, '2026-12-01'), (e: unknown) => e instanceof ReceiptError && e.code === 'INVALID_DATES' && e.status === 400);
+  for (const [patch, field] of [[{ invoice_date: '2026-11-17' }, 'invoice_number'], [{ invoice_number: 'INV-1' }, 'invoice_date']] as const) {
+    assert.throws(() => validateReceipt({ ...raw, ...patch }, 1310, '2026-12-12'), (e: unknown) => {
+      assert.ok(e instanceof ReceiptError); assert.equal(e.code, 'INVALID_INVOICE_PAIR'); assert.equal(e.status, 400); assert.deepEqual(e.context, { field });
+      assert.equal(errorMessage('save', e.code, undefined, e.context), `Save: Fill in both invoice number and invoice date, or leave both blank. (${field.replace('_', ' ')})`); return true;
+    });
+  }
+  assert.doesNotMatch(errorMessage('save', 'INVALID_DATES'), /invoice/i);
+  assert.equal(validateReceipt({ ...raw, invoice_number: 'INV-1', invoice_date: '2026-11-17' }, 1310, '2026-12-12').invoice_number, 'INV-1');
+});
 test('unknown exceptions produce a correlated safe response and sanitized log', async () => {
   const old = console.error; const logs: unknown[][] = []; console.error = (...args) => { logs.push(args); };
   try {

@@ -10,13 +10,28 @@ import { INCOMING_CUSTOMS_TYPES } from '@/lib/validators/constants/customs-docum
 const line = () => ({ item_type: 'HIBE-M', item_code: '', item_name: '', hs_code: '', uom: '', qty: '', currency: 'IDR', amount: '' });
 const initial = () => ({ wms_id: '', incoming_date: new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Jakarta' }).format(new Date()), owner: '',
   customs_document_type: 'N', ppkek_number: 'N', customs_registration_date: 'N', incoming_evidence_number: '', invoice_number: '', invoice_date: '', shipper_name: '', items: [line()] });
+// Mirrors only the "is it filled" part of server validation; the server stays authoritative for formats and rules.
+const REQUIRED_HEADER = ['incoming_date', 'owner', 'incoming_evidence_number', 'shipper_name', 'customs_document_type', 'ppkek_number', 'customs_registration_date'];
+const REQUIRED_ITEM = ['item_type', 'item_code', 'item_name', 'uom', 'qty', 'currency', 'amount'];
+const HINTS: Record<string, string> = { incoming_date: 'Today or an earlier date', invoice_number: 'Optional: fill both invoice number and date, or leave both blank',
+  qty: 'Greater than 0, up to 3 decimals', amount: 'Use 0 if there is no value; up to 4 decimals' };
+const blank = (s: unknown) => String(s ?? '').trim() === '';
+function missingFields(v: ReturnType<typeof initial>) {
+  const issues: Record<string, string> = {};
+  for (const k of REQUIRED_HEADER) if (blank(v[k as keyof typeof v])) issues[k] = k === 'ppkek_number' || k === 'customs_registration_date' ? 'Required (use N for non facility)' : 'Required';
+  if (blank(v.invoice_number) !== blank(v.invoice_date)) issues[blank(v.invoice_number) ? 'invoice_number' : 'invoice_date'] = blank(v.invoice_number)
+    ? 'Fill in the invoice number too, or clear the invoice date' : 'Fill in the invoice date too, or clear the invoice number';
+  v.items.forEach((item, n) => { for (const k of REQUIRED_ITEM) if (blank(item[k as keyof typeof item])) issues[`items.${n}.${k}`] = 'Required'; });
+  return issues;
+}
 export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boolean; onClose: () => void; onSuccess: (version?: number) => void; receipt?: ReceiptDTO }) {
   const toast = useToast(); const [value, setValue] = useState(initial); const [busy, setBusy] = useState(false); const [processing, setProcessing] = useState(false); const [error, setError] = useState(''); const [uncertain, setUncertain] = useState(false); const inFlight = useRef(false);
+  const [checked, setChecked] = useState(false); const issues: Record<string, string> = checked ? missingFields(value) : {};
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
     if (!open || uncertain) return;
-    setError('');
+    setError(''); setChecked(false);
     if (receipt) {
       const r = receipt.receipt;
       setValue({ ...r, owner: String(r.owner), customs_document_type: r.is_non_facility ? 'N' : r.customs_document_type ?? '',
@@ -35,6 +50,8 @@ export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boo
   };
   const save = async () => {
     if (inFlight.current || uncertain) return;
+    const missing = Object.keys(missingFields(value)).length;
+    if (missing) { const message = `Save: complete ${missing} field${missing > 1 ? 's' : ''} marked in red. Nothing was saved.`; setChecked(true); setError(message); toast.error(message); return; }
     inFlight.current = true; setBusy(true); setError('');
     let saved = false;
     try {
@@ -86,6 +103,7 @@ export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boo
     } finally { setProcessing(false); setBusy(false); inFlight.current = false; }
   };
   const field = (key: keyof Omit<typeof value, 'items'>, label: string, immutable = false) => <TextField key={key} fullWidth label={label} value={value[key]} disabled={busy || !!receipt && immutable}
+    required={REQUIRED_HEADER.includes(key)} error={!!issues[key]} helperText={issues[key] ?? HINTS[key]}
     onChange={e => setValue(v => ({ ...v, [key]: e.target.value, ...(key === 'incoming_date' ? { wms_id: '' } : {}) }))} />;
   return <Dialog open={open} onClose={busy ? undefined : onClose} maxWidth="md" fullWidth PaperProps={{ sx: { borderRadius: 2 } }}>
     <DialogTitle sx={theme => ({ bgcolor: alpha(theme.palette.primary.main, 0.08), borderBottom: `1px solid ${alpha(theme.palette.primary.main, 0.1)}` })}>
@@ -94,18 +112,18 @@ export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boo
     </DialogTitle>
     <DialogContent sx={{ mt: 3 }}><Stack spacing={3} sx={{ textAlign: 'left' }}>
       {error && <Alert severity="error">{error}</Alert>}
-      <Alert severity="info">Save records the receipt and starts stock processing. Reference and date stay fixed after Save.</Alert>
+      <Alert severity="info">Save records the receipt and starts stock processing. Reference and date stay fixed after Save. Fields marked * are required.</Alert>
       <Box sx={{ p: 2, borderRadius: 1, border: '1px solid', borderColor: 'divider', bgcolor: theme => alpha(theme.palette.primary.main, 0.02), display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))' }, gap: 2 }}>
         {field('incoming_date', 'Incoming date (YYYY-MM-DD)', true)}
         <TextField fullWidth label={receipt ? "Reviewed FI reference" : "FI reference (optional preview)"} value={value.wms_id} slotProps={{ input: { readOnly: true } }} helperText={receipt ? undefined : "Leave unpreviewed to allocate on Save. A preview is non-reserving; Save uses that exact FI."} />
         {!receipt && <Button variant="outlined" sx={{ textTransform: 'none' }} onClick={preview} disabled={busy}>Preview reference</Button>}
         {field('owner', 'Owner company code')}{field('incoming_evidence_number', 'Evidence number')}{field('shipper_name', 'Supplier')}
-        <TextField fullWidth select label="Customs type" value={value.customs_document_type} disabled={busy || !!receipt}
+        <TextField fullWidth select required label="Customs type" value={value.customs_document_type} disabled={busy || !!receipt} error={!!issues.customs_document_type} helperText={issues.customs_document_type}
           onChange={e => setValue(v => ({ ...v, customs_document_type: e.target.value, ...(e.target.value === 'N' ? { ppkek_number: 'N', customs_registration_date: 'N' } : { ppkek_number: '', customs_registration_date: '' }) }))}>
           <MenuItem value="N">N — Non facility</MenuItem>{INCOMING_CUSTOMS_TYPES.map(t => <MenuItem key={t} value={t}>{t}</MenuItem>)}
         </TextField>
         {field('ppkek_number', 'PPKEK / N', true)}{field('customs_registration_date', 'Registration date / N', true)}
-        {field('invoice_number', 'Invoice number (optional pair)')}{field('invoice_date', 'Invoice date (YYYY-MM-DD)')}
+        {field('invoice_number', 'Invoice number')}{field('invoice_date', 'Invoice date (YYYY-MM-DD)')}
       </Box>
       {value.items.map((item, index) => <Box key={index} sx={{ border: 1, borderColor: 'divider', borderRadius: 1, p: 2, bgcolor: theme => alpha(theme.palette.primary.main, 0.02) }}>
         <Typography variant="subtitle2" fontWeight="bold" sx={{ mb: 2 }}>Item {index + 1}</Typography>
@@ -113,6 +131,7 @@ export function ReceiptDialog({ open, onClose, onSuccess, receipt }: { open: boo
           {Object.keys(line()).map(k => { const key = k as keyof typeof item;
             const immutable = !!receipt && 'id' in item && ['item_type','item_code','uom'].includes(k);
             return <TextField key={k} fullWidth label={k.split('_').map(word => word === 'uom' || word === 'hs' ? word.toUpperCase() : word.charAt(0).toUpperCase() + word.slice(1)).join(' ')} value={item[key]} disabled={busy || immutable}
+              required={REQUIRED_ITEM.includes(k)} error={!!issues[`items.${index}.${k}`]} helperText={issues[`items.${index}.${k}`] ?? HINTS[k]}
               onChange={e => setValue(v => ({ ...v, items: v.items.map((i, n) => n === index ? { ...i, [key]: e.target.value } : i) }))} />;
           })}
         </Box>
