@@ -393,7 +393,9 @@ export default function INSWLogsPage() {
       minWidth: 150,
       format: (value: string, row: INSWLog) => {
         const result = recordedResult(row);
-        return <Chip label={result.label} color={result.color} size="small" />;
+        return result.resolved
+          ? <Chip label={result.label} size="small" title={result.explanation} sx={{ bgcolor: '#a3e635', color: '#1a2e05', fontWeight: 700 }} />
+          : <Chip label={result.label} color={result.color} size="small" />;
       },
     },
     {
