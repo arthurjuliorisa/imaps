@@ -33,7 +33,8 @@ export function validateReceipt(raw: unknown, company: number, today = jakartaTo
   }
   const v = parsed.data;
   canonicalReference(v.wms_id, company, v.incoming_date);
-  if (v.incoming_date > today || Boolean(v.invoice_number) !== Boolean(v.invoice_date)) fail('INVALID_DATES', 400);
+  if (v.incoming_date > today) fail('INVALID_DATES', 400);
+  if (Boolean(v.invoice_number) !== Boolean(v.invoice_date)) fail('INVALID_INVOICE_PAIR', 400, { field: v.invoice_number ? 'invoice_date' : 'invoice_number' });
   const markers = [v.customs_document_type, v.ppkek_number, v.customs_registration_date].filter(v => v === 'N').length;
   if (markers && markers !== 3) fail('PARTIAL_NON_FACILITY', 400);
   if (!markers && (!(INCOMING_CUSTOMS_TYPES as readonly string[]).includes(v.customs_document_type) || v.customs_registration_date > v.incoming_date)) fail('INVALID_CUSTOMS', 400);

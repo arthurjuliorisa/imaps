@@ -14,8 +14,12 @@ export function transmissionResult(outcome: string | null | undefined, _delivery
   return { label: 'Not Recorded', explanation: 'No definitive attempt result is recorded. This does not prove a POST never started.', color: 'info' };
 }
 
-export function recordedResult(log: { insw_status: string; current_queue?: OperationalState | null }) {
+export function recordedResult(log: { id?: string; queue_id?: string | null; insw_status: string; current_queue?: OperationalState | null }): Result & { resolved?: boolean } {
   const q = log.current_queue;
+  // Product decision (Dec 2026): once an administrator resolves a cycle, its latest row reads
+  // "Success (by resolved)". Earlier attempts keep their stored result. Still no INSW receipt proof.
+  if (q?.resolution && (q.latest_log_id ? q.latest_log_id === log.id : q.id === log.queue_id || !!log.id?.startsWith('queue:')))
+    return { label: 'Success (by resolved)', explanation: 'Resolved by an administrator; this does not confirm receipt by INSW.', color: 'success', resolved: true };
   if (log.insw_status === 'NO_ATTEMPT_LOG' && q && !q.stable_reference_conflict && ['READY', 'CLAIMED'].includes(q.status) && q.retry_index === 0
     && q.delivery_state !== 'KNOWN_SUCCESS' && !q.attempt?.completed_at && (q.status === 'CLAIMED' || !q.attempt && !q.attempts_started)) return { label: '—', explanation: 'No new recorded attempt.', color: 'info' as const };
   return transmissionResult(log.insw_status);

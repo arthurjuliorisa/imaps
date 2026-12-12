@@ -32,8 +32,15 @@ const nodes = (node: any): any[] => !node || typeof node !== 'object' ? [] : Arr
 const button = (tree: any, label: string) => nodes(tree).find(n => n.type === 'Button' && [n.props.children].flat().join('') === label);
 const deferred = () => { let resolve!: (r: Response) => void; const promise = new Promise<Response>(r => { resolve = r; }); return { promise, resolve }; };
 const tick = () => new Promise<void>(r => setImmediate(r));
+// Fill the manual receipt form the way a user would; the dialog blocks Save while required fields are blank.
+const filled: [string, string][] = [['Owner company code', '1310'], ['Evidence number', 'EV'], ['Supplier', 'Supplier'], ['Item Code', 'CODE'], ['Item Name', 'Machine'], ['UOM', 'PCS'], ['Qty', '1'], ['Amount', '0']];
+const textField = (tree: any, label: string) => nodes(tree).find(n => n.type === 'TextField' && n.props.label === label);
+const fillRequired = (tree: any) => { for (const [label, v] of filled) textField(tree, label).props.onChange({ target: { value: v } }); };
 const value = { company: 1310, id: 1, date: '2026-12-02', reference: 'FI-1310-261202-001', version: 1, stock: 'PENDING', locked: false, send: 'NONE', actions: { edit: false, stockRetry: true, submit: true, send: false }, receipt: {} };
 const row = { id: 'IN-1-item', transactionType: 'IN', docDate: value.date, wmsId: value.reference };
+// A complete saved non-facility receipt, as the status API returns it for Edit.
+const savedReceipt = { wms_id: value.reference, incoming_date: value.date, owner: 1310, customs_document_type: null, ppkek_number: 'N', customs_registration_date: null, incoming_evidence_number: 'EV', invoice_number: null, invoice_date: null, shipper_name: 'Supplier',
+  items: [{ id: 1, item_type: 'HIBE-M', item_code: 'CODE', item_name: 'Machine', hs_code: null, uom: 'PCS', qty: '1', currency: 'IDR', amount: '0' }], is_non_facility: true };
 const status = (v: any = value) => Response.json({ feature: { create: true }, receipts: [{ ...v, owned: true }] });
 
 test('modal opens without a request; pending is immediate, duplicates blocked, successful stock refresh is exact and avoids list reload', async () => {
@@ -97,16 +104,38 @@ test('manual Save omits an unpreviewed FI, reports persisted FI, invalidates pre
   const render = () => h.render(() => h.exports.ReceiptDialog({ open: true, receipt, onClose() { closed++; }, onSuccess() {} }));
   const old = global.fetch; global.fetch = (async (url: any, init: any) => { calls.push({ url, body: JSON.parse(init.body) }); return String(url).includes('preview-reference') ? Response.json({ references: [value.reference] }) : String(url).endsWith('/1') ? Response.json({ version: 2, changed: true }) : Response.json({ success: true, receipts: [{ ...value, reference: 'FI-1310-261202-009', stock: { state: 'COMPLETE', remaining: 0 } }] }); }) as typeof fetch;
   try {
-    render(); let tree = render(); assert.equal(button(tree, 'Save receipt').props.disabled, false);
+    render(); fillRequired(render()); let tree = render(); assert.equal(button(tree, 'Save receipt').props.disabled, false);
     await button(tree, 'Save receipt').props.onClick(); assert.equal('wms_id' in calls[0].body, false); assert.equal(closed, 1);
     assert.equal(h.messages[0], 'FI-1310-261202-009: saved. Stock processing complete.');
     await button(render(), 'Preview reference').props.onClick(); await button(render(), 'Save receipt').props.onClick(); assert.equal(calls[2].body.wms_id, value.reference);
     nodes(render()).find(n => n.type === 'TextField' && n.props.label === 'Incoming date (YYYY-MM-DD)').props.onChange({ target: { value: '2026-12-01' } });
     await button(render(), 'Save receipt').props.onClick(); assert.equal('wms_id' in calls[3].body, false); assert.equal(calls[3].body.incoming_date, '2026-12-01');
-    receipt = { ...value, receipt: { wms_id: value.reference, incoming_date: value.date, owner: 1310, items: [], is_non_facility: true } };
+    receipt = { ...value, receipt: savedReceipt };
     // Remount Edit as the page does; reference is required and remains explicit.
     const edit = component('ReceiptDialog'); const editRender = () => edit.render(() => edit.exports.ReceiptDialog({ open: true, receipt, onClose() {}, onSuccess() {} }));
     editRender(); await button(editRender(), 'Save receipt').props.onClick(); assert.equal(calls[4].body.receipt.wms_id, value.reference); assert.equal(calls[4].body.reference, value.reference);
+  } finally { global.fetch = old; }
+});
+
+test('manual Save marks required fields, blocks blank or half-filled input locally, and allows backdated receipts', async () => {
+  const h = component('ReceiptDialog'); const calls: any[] = [];
+  const render = () => h.render(() => h.exports.ReceiptDialog({ open: true, onClose() {}, onSuccess() {} }));
+  const old = global.fetch; global.fetch = (async (_url: any, init: any) => { calls.push(JSON.parse(init.body)); return Response.json({ success: true, receipts: [{ ...value, stock: { state: 'COMPLETE', remaining: 0 } }] }); }) as typeof fetch;
+  try {
+    render(); let tree = render();
+    for (const label of ['Incoming date (YYYY-MM-DD)', 'Owner company code', 'Evidence number', 'Supplier', 'PPKEK / N', 'Item Code', 'Qty', 'Amount']) assert.equal(textField(tree, label).props.required, true, label);
+    for (const label of ['Invoice number', 'Invoice date (YYYY-MM-DD)', 'HS Code']) assert.equal(textField(tree, label).props.required, false, label);
+    assert.equal(textField(tree, 'Owner company code').props.error, false); // no red before the first Save attempt
+    await button(tree, 'Save receipt').props.onClick(); assert.equal(calls.length, 0);
+    tree = render(); assert.equal(textField(tree, 'Owner company code').props.error, true); assert.equal(textField(tree, 'Amount').props.error, true);
+    assert.equal(textField(tree, 'Incoming date (YYYY-MM-DD)').props.error, false); assert.match(h.messages[0], /complete 8 fields marked in red\. Nothing was saved/);
+    fillRequired(tree); textField(tree, 'Invoice date (YYYY-MM-DD)').props.onChange({ target: { value: '2026-11-17' } });
+    textField(tree, 'Incoming date (YYYY-MM-DD)').props.onChange({ target: { value: '2026-11-17' } });
+    tree = render(); assert.equal(textField(tree, 'Invoice number').props.error, true); assert.match(textField(tree, 'Invoice number').props.helperText, /invoice number too/);
+    await button(tree, 'Save receipt').props.onClick(); assert.equal(calls.length, 0);
+    textField(tree, 'Invoice number').props.onChange({ target: { value: 'INV-1' } });
+    await button(render(), 'Save receipt').props.onClick(); assert.equal(calls.length, 1);
+    assert.equal(calls[0].incoming_date, '2026-11-17'); assert.equal(calls[0].invoice_number, 'INV-1'); assert.equal(calls[0].invoice_date, '2026-11-17');
   } finally { global.fetch = old; }
 });
 
@@ -115,7 +144,7 @@ test('ambiguous manual Save blocks a second submission without automatic retry',
   const render = () => h.render(() => h.exports.ReceiptDialog({ open: true, onClose() {}, onSuccess() {} }));
   const old = global.fetch; global.fetch = (() => { calls++; return d.promise; }) as typeof fetch;
   try {
-    render(); const save = button(render(), 'Save receipt'); const pending = save.props.onClick(); await save.props.onClick(); assert.equal(calls, 1);
+    render(); fillRequired(render()); const save = button(render(), 'Save receipt'); const pending = save.props.onClick(); await save.props.onClick(); assert.equal(calls, 1);
     assert.equal(button(render(), 'Saving…').props.disabled, true);
     d.resolve(Response.json({ code: 'REVIEW_REQUIRED' }, { status: 500 })); await pending;
     assert.equal(button(render(), 'Save receipt').props.disabled, true); await button(render(), 'Save receipt').props.onClick(); assert.equal(calls, 1);
@@ -185,7 +214,7 @@ test('committed Save with failed stock reports recovery and never sends another 
     const render = () => h.render(() => h.exports.ReceiptDialog({
       open: true, onClose() {}, onSuccess() { refreshed++; },
     }));
-    render();
+    render(); fillRequired(render());
     await button(render(), 'Save receipt').props.onClick();
     assert.equal(calls, 1);
     assert.equal(refreshed, 1);
@@ -276,7 +305,7 @@ test('Capital Goods grid routes exact owned receipts to dedicated actions and pr
 for (const outcome of ['complete', 'uncertain', 'no progress', 'no change'] as const) {
   test(`Edit stock workflow handles ${outcome}`, async () => {
     const h = component('ReceiptDialog');
-    const receipt = { ...value, version: 4, receipt: { wms_id: value.reference, incoming_date: value.date, owner: 1310, items: [] } };
+    const receipt = { ...value, version: 4, receipt: savedReceipt };
     const requests: any[] = [];
     let refreshed = 0;
     let closed = 0;

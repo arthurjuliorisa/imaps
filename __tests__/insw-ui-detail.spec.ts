@@ -213,13 +213,19 @@ test('detail loading, failure/retry and empty history have visible feedback', ()
 });
 
 
-test('Resolved list retains Failed; detail shows actor/time/notes and historical conflict', () => {
+test('Resolved latest row reads Success (by resolved), earlier rows keep Failed; detail shows actor/time/notes and historical conflict', () => {
   const row = { ...log, current_queue: { ...q, stable_reference_conflict: true,
     resolution: { resolved_by: 'Admin identity', resolved_at: '2026-11-11T01:00:00Z', notes: 'Externally reconciled <script>text</script>' } } };
   const list = render({ 0: [row], 1: false });
   expect(list.text).toContain('Resolved');
-  expect(list.text).toContain('Failed');
+  expect(list.text).toContain('Success (by resolved)');
+  expect(list.html).toContain('does not confirm receipt by INSW');
   expect(list.text).not.toContain('Externally reconciled');
+  const earlier = render({ 0: [{ ...row, id: '10' }], 1: false });
+  expect(earlier.text).toContain('Failed');
+  expect(earlier.text).not.toContain('Success (by resolved)');
+  expect(presentation.recordedResult({ ...row, current_queue: { ...row.current_queue, resolution: null } } as any).label).toBe('Failed');
+  expect(presentation.recordedResult({ id: 'queue:q', insw_status: 'NO_ATTEMPT_LOG', current_queue: { ...row.current_queue, latest_log_id: null } } as any).label).toBe('Success (by resolved)');
   const detail = render({ 1: false, 15: true, 16: '11', 17: row });
   for (const text of ['Resolved By', 'Admin identity', 'Resolved At', 'Resolution Notes', 'Externally reconciled', 'Historical queue state', 'Conflicting queue identities']) expect(detail.text).toContain(text);
   expect(detail.html).not.toContain('<script>text</script>');
@@ -230,7 +236,7 @@ function renderResolveControl(role: string, values: unknown[] = [true, '', false
   let index = 0;
   const hooks = { ...React, useState: () => [values[index++], () => {}], useRef: () => ({ current: false }) };
   const imports: any = { react: hooks, 'react/jsx-runtime': require('react/jsx-runtime'),
-    'next-auth/react': { useSession: () => ({ data: { user: { role } } }) }, dayjs,
+    'next-auth/react': { useSession: () => ({ data: { user: { role } } }) }, dayjs, '@mui/icons-material': require('@mui/icons-material'),
     '@mui/material': { ...mui, Dialog: ({ open, children }: any) => open ? React.createElement('section', null, children) : null } };
   const exports: any = {};
   vm.runInNewContext(ts.transpileModule(readFileSync('app/components/AdminResolve.tsx', 'utf8'), {
@@ -247,6 +253,7 @@ test('Admin Resolve dialog renders required bounded notes and explicit no-receip
   expect(view.html).toContain('maxLength="2000"');
   expect(view.html).toContain('required');
   expect(view.html).toMatch(/<button[^>]*disabled[^>]*>Confirm resolution<\/button>/);
+  expect(view.html).toMatch(/<button[^>]*MuiButton-contained[^>]*>.*Resolve<\/button>/); // filled, clearly clickable
 });
 
 test('Shared Resolve control hides action from non-Admins and disables submission during save', () => {

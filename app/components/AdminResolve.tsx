@@ -3,6 +3,7 @@
 import { useRef, useState } from 'react';
 import { useSession } from 'next-auth/react';
 import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, TextField, Typography } from '@mui/material';
+import { TaskAlt } from '@mui/icons-material';
 import dayjs from 'dayjs';
 import type { AdminResolution } from '@/lib/insw-queue/operational-state';
 
@@ -23,7 +24,9 @@ export function AdminResolve({ queueId, eligible, resolution, detail = false, on
   </Box> : null;
   if (session?.user?.role !== 'ADMIN' || !queueId || !eligible) return null;
   return <>
-    <Button size="small" onClick={() => { setError(null); setNotes(''); setOpen(true); }}>Resolve</Button>
+    <Button size="small" variant="contained" color="warning" disableElevation startIcon={<TaskAlt />}
+      sx={{ alignSelf: 'flex-start', textTransform: 'none', fontWeight: 600 }}
+      onClick={() => { setError(null); setNotes(''); setOpen(true); }}>Resolve</Button>
     <Dialog open={open} onClose={() => { if (!submitting.current) setOpen(false); }} maxWidth="sm" fullWidth aria-labelledby="admin-resolve-title" aria-describedby="admin-resolve-confirmation">
       <DialogTitle id="admin-resolve-title">Resolve transmission</DialogTitle>
       <DialogContent>
