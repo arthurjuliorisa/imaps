@@ -10,7 +10,7 @@ import { ITEM_TYPE_TO_INSW_CATEGORY, INSW_ENDPOINTS } from '../types/insw-api.ty
 import { assertGate } from './auth';
 import { fail, type Actor, type Scope, type SendState, type Control } from './contracts';
 import { readOwned, sourceInput, validateMasters, type DB } from './repository';
-import { assertNoWmsHistory } from './namespace';
+import { assertNoWmsHistory, unidentifiedIncomingWmsLog } from './namespace';
 export const sha256 = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex');
 type ResponseEvidence = { state: 'COMPLETE' | 'EMPTY' | 'TOO_LARGE' | 'INCOMPLETE' | 'UNAVAILABLE'; format: 'JSON' | 'TEXT' | null; contentType: string | null; statusText?: string };
 export type Outcome = { state: 'SUCCESS' | 'REJECTED' | 'UNKNOWN'; code: string; http: number | null; bytes: number; observedAt: string;
@@ -213,13 +213,13 @@ export async function capitalGoodsResendEvidence(db: DB, company: number, ids: b
     WITH p AS MATERIALIZED (SELECT *, ${sqlFold(Prisma.sql`wms_id`)} AS ref FROM insw_tracking_log WHERE company_code = ${company} AND id = ANY(${candidates}::bigint[])),
     patterns AS MATERIALIZED (SELECT array_agg('%' || replace(replace(replace(ref,
       chr(92), chr(92)||chr(92)), '%', chr(92)||'%'), '_', chr(92)||'_') || '%') AS refs FROM p),
-    w AS MATERIALIZED (SELECT action, wms_id, wms_request_payload->>'wms_id' AS payload_id,
+    w AS MATERIALIZED (SELECT action, wms_id, ${unidentifiedIncomingWmsLog()} AS unidentified,
       ${sqlFold(Prisma.sql`wms_id`)} AS ref, ${sqlFold(Prisma.sql`wms_request_payload->>'wms_id'`)} AS payload_ref
       FROM wms_transmission_logs CROSS JOIN patterns
       WHERE (company_code = ${company} OR company_code IS NULL OR wms_request_payload->>'company_code' = ${String(company)})
         AND (wms_id COLLATE "C" ILIKE ANY(patterns.refs)
           OR (wms_request_payload->>'wms_id') COLLATE "C" ILIKE ANY(patterns.refs)
-          OR action LIKE 'WMS_PROCESS_INCOMING_GOODS%' AND wms_id IS NULL AND wms_request_payload->>'wms_id' IS NULL)),
+          OR ${unidentifiedIncomingWmsLog()})),
     q AS MATERIALIZED (SELECT wms_reference, ${sqlFold(Prisma.sql`wms_reference`)} AS ref,
       ARRAY(SELECT ${sqlFold(Prisma.sql`value #>> '{}'`)} FROM jsonb_path_query(frozen_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan') v(value)) AS refs
       FROM insw_queue_cycle WHERE company_code = ${company} AND operation = 'INCOMING'),
@@ -233,8 +233,7 @@ export async function capitalGoodsResendEvidence(db: DB, company: number, ids: b
           OR EXISTS (SELECT 1 FROM jsonb_array_elements(jsonb_path_query_array(insw_request_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan')) v(value)
             WHERE (value #>> '{}') COLLATE "C" ILIKE ANY(patterns.refs))))
     SELECT p.id FROM p WHERE
-      NOT EXISTS (SELECT 1 FROM w WHERE w.ref = p.ref OR w.payload_ref = p.ref
-        OR w.action LIKE 'WMS_PROCESS_INCOMING_GOODS%' AND w.wms_id IS NULL AND w.payload_id IS NULL)
+      NOT EXISTS (SELECT 1 FROM w WHERE w.ref = p.ref OR w.payload_ref = p.ref OR w.unidentified)
       AND NOT EXISTS (SELECT 1 FROM q WHERE q.wms_reference IS NULL OR q.ref = p.ref OR p.ref = ANY(q.refs))
       AND NOT EXISTS (SELECT 1 FROM t WHERE t.id <> p.id AND (${currentTracking ?? null}::bigint IS NULL OR t.id <> ${currentTracking ?? null})
         AND (t.transaction_type IN ('incoming','capital_goods_in') AND (t.transaction_id = p.transaction_id OR t.wms_id IS NULL OR t.wms_id = '')
