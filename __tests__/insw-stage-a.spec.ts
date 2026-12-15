@@ -51,6 +51,11 @@ test('A14–A19/A24: bounded signatures; unknown and normalized responses never 
   expect(classifyResponse(429, rate, payload).reasonCode).toBe('RATE_LIMIT_REJECTION');
   expect(classifyResponse(400, { status: false, code: '02', message: 'data barang 0471A11000PR tidak ada' }, payload).reasonCode).toBe('MISSING_ITEM_VALIDATION');
   expect(transmissionError('data barang 0471A11000PR tidak ada')).toBe('data barang 0471A11000PR tidak ada');
+  // A15 literal observed from INSW (FO-1370-261125-001): shown as recorded, classification stays UNKNOWN.
+  expect(transmissionError('Data belum diproses.')).toBe('Data belum diproses.');
+  expect(classifyResponse(400, { status: false, code: '02', message: 'Data belum diproses.' }, payload).reasonCode).toBe('UNRECOGNIZED_CODE_02');
+  for (const other of ['Data belum diproses. <script>x</script>', 'Data belum diproses karena token', ' Data belum diproses.'])
+    expect(transmissionError(other)).toBe('Transmission could not be completed. Review the recorded error with support.');
   const duplicate = { status: false, code: '02', message: 'Atas nomor dokumen kegiatan DOC sudah pernah dikirim' };
   expect(classifyResponse(400, duplicate, payload).kind).toBe('DUPLICATE_POSSIBILITY');
   for (const body of [{ ...duplicate, message: 'data belum diproses' }, { ...duplicate, message: 'Atas nomor dokumen kegiatan OTHER sudah pernah dikirim' },

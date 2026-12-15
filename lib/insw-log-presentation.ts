@@ -66,6 +66,7 @@ export function transmissionError(value: string | null | undefined): string | nu
   if (!value) return null;
   if (/^data barang [A-Za-z0-9._/-]{1,100} tidak ada$/.test(value)
     || /^Atas nomor dokumen kegiatan [A-Za-z0-9._/ -]{1,500} sudah pernah dikirim\.?$/.test(value)
+    || /^Data belum diproses\.?$/.test(value)
     || value === 'API rate limit exceeded') return value;
   if (/timeout|timed out|ETIMEDOUT/i.test(value)) return 'The connection timed out. Receipt by INSW may need confirmation.';
   if (/ECONNREFUSED|ENOTFOUND|network|socket/i.test(value)) return 'A connection problem interrupted transmission.';
