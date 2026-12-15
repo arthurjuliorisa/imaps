@@ -58,13 +58,25 @@ export async function assertReferencesUnused(db: DB, company: number, references
   if (rows[0]?.conflict !== false) fail('REFERENCE_HISTORY_CONFLICT');
   await assertNoOrphanDelivery(db, company);
 }
+/** A WMS incoming log with no WMS identity is ambiguous delivery history, except one
+ * request shape: the incoming-goods route logs SYSTEM_ERROR without a payload only when
+ * the body never became an object (unparsable JSON or a literal null), so the service never ran.
+ * Persistence needs a validated object payload, which is then stored. Retry logs never use
+ * SYSTEM_ERROR, so they stay covered. Expiry is not evidence. The exemption must never be NULL
+ * (error_type is nullable), or a NULL would silently drop the row from the check. */
+export function unidentifiedIncomingWmsLog(alias?: 'w'): Prisma.Sql {
+  const c = (column: string) => Prisma.raw(alias ? `${alias}.${column}` : column);
+  return Prisma.sql`(${c('action')} LIKE 'WMS_PROCESS_INCOMING_GOODS%' AND ${c('wms_id')} IS NULL AND ${c('wms_request_payload')}->>'wms_id' IS NULL
+    AND NOT (${c('action')} = 'WMS_PROCESS_INCOMING_GOODS' AND ${c('transmission_status')} = 'ERROR' AND coalesce(${c('error_type')}, '') = 'SYSTEM_ERROR'
+      AND (${c('wms_request_payload')} IS NULL OR jsonb_typeof(${c('wms_request_payload')}) = 'null')))`;
+}
 export async function assertNoOrphanDelivery(db: DB, company: number) {
   const [row] = await db.$queryRaw<{ conflict: boolean }[]>`SELECT
     EXISTS(SELECT 1 FROM insw_queue_cycle WHERE company_code = ${company} AND operation = 'INCOMING'
       AND (wms_reference IS NULL OR frozen_payload#>>'{data,0,dokumenKegiatan,0,nomorDokKegiatan}' IS NULL))
     OR EXISTS(SELECT 1 FROM insw_tracking_log WHERE company_code = ${company} AND transaction_type IN ('incoming','capital_goods_in') AND (wms_id IS NULL OR wms_id = ''))
     OR EXISTS(SELECT 1 FROM wms_transmission_logs WHERE (company_code = ${company} OR company_code IS NULL)
-      AND action LIKE 'WMS_PROCESS_INCOMING_GOODS%' AND wms_id IS NULL AND wms_request_payload->>'wms_id' IS NULL)
+      AND ${unidentifiedIncomingWmsLog()})
     AS conflict`;
   if (row?.conflict !== false) fail('ORPHAN_HISTORY_REVIEW_REQUIRED');
 }

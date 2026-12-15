@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { foldedReference, reservedReference, canonicalReference, referenceAfter, assertHistoricalReplay, assertReferencesUnused, JS_TRIM, sqlFold } from '../lib/capital-goods-incoming/namespace';
+import { foldedReference, reservedReference, canonicalReference, referenceAfter, assertHistoricalReplay, assertReferencesUnused, JS_TRIM, sqlFold,
+  unidentifiedIncomingWmsLog, assertNoOrphanDelivery } from '../lib/capital-goods-incoming/namespace';
+import { readFileSync } from 'node:fs';
 import { Prisma } from '@prisma/client';
 const db = (rows: unknown) => ({ $queryRaw: async () => rows }) as never;
 test('all JS trim characters and ASCII case variants reserve FI without changing ordinary references', () => {
@@ -24,4 +26,18 @@ test('historical FI requires positive original async evidence and excludes owner
 test('historical collision and unresolvable history fail closed', async () => {
   await assert.rejects(assertReferencesUnused(db([{ conflict: true }]), 1370, ['FI-1370-261202-001']));
   await assert.rejects(assertReferencesUnused(db([]), 1370, ['FI-1370-261202-001']));
+});
+test('unidentified WMS incoming log exempts only an unparsed request (SYSTEM_ERROR, no payload)', async () => {
+  const plain = unidentifiedIncomingWmsLog().sql.replace(/\s+/g, ' ');
+  assert.match(plain, /action LIKE 'WMS_PROCESS_INCOMING_GOODS%' AND wms_id IS NULL AND wms_request_payload->>'wms_id' IS NULL/);
+  assert.match(plain, /AND NOT \(action = 'WMS_PROCESS_INCOMING_GOODS' AND transmission_status = 'ERROR' AND coalesce\(error_type, ''\) = 'SYSTEM_ERROR' AND \(wms_request_payload IS NULL OR jsonb_typeof\(wms_request_payload\) = 'null'\)\)/);
+  assert.doesNotMatch(plain, /expires_at/); // retention is not evidence that nothing was processed
+  assert.match(unidentifiedIncomingWmsLog('w').sql, /w\.action LIKE [\s\S]* w\.wms_id IS NULL [\s\S]* jsonb_typeof\(w\.wms_request_payload\)/);
+  let seen = '';
+  await assertNoOrphanDelivery({ $queryRaw: async (q: TemplateStringsArray | Prisma.Sql, ...values: unknown[]) => {
+    seen = Prisma.sql(q as TemplateStringsArray, ...values).sql; return [{ conflict: false }]; } } as never, 1370);
+  assert.ok(seen.replace(/\s+/g, ' ').includes(plain), 'Save check uses the shared predicate');
+  const send = readFileSync('lib/capital-goods-incoming/send.ts', 'utf8');
+  assert.doesNotMatch(send, /wms_id IS NULL AND (w\.)?(wms_request_payload->>'wms_id'|payload_id) IS NULL/, 'Resend check has no private copy');
+  assert.equal(send.match(/unidentifiedIncomingWmsLog\(/g)?.length, 2);
 });
