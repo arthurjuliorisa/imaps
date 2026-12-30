@@ -114,7 +114,7 @@ for (const provider of providerCases) test(`production Send atomically retains $
   const { Prisma } = await import('@prisma/client');
   process.env.CG_IN_CUTOVER_VERIFIED='guards-drained-history-acl-uat';process.env.CG_IN_ENABLED_COMPANIES='1370';process.env.CG_IN_SEND_ENABLED_COMPANIES='1370';
   process.env.INSW_1370_USE_TEST_MODE='true';process.env.INSW_1370_API_KEY='offline-only-synthetic';process.env.INSW_1370_UNIQUE_KEY_TEST='offline-only-synthetic';
-  const scope={company:1370,id:7,date:'2026-12-02',reference:'FI-1370-261202-001'};const actor={company:1370,user:'offline',grants:{canView:true,canCreate:true,canEdit:true}};
+  const scope={company:1370,id:7,date:'2026-12-02',reference:'FI-1370-261202-001'};const actor={company:1370,user:'offline',grants:{canView:true,canCreate:true,canEdit:true,canDelete:true,canSend:true}};
   const control:any={company_code:1370,incoming_good_id:7,incoming_date:new Date(scope.date),wms_id:scope.reference,version:1,stock_version:1,stock_state:'COMPLETE',remaining_keys:[],send_state:'NONE',lock_kind:null,claim_id:null,tracking_log_id:null};
   const header:any={id:7,company_code:1370,wms_id:scope.reference,incoming_date:new Date(scope.date),owner:1380,customs_document_type:null,ppkek_number:'N',customs_registration_date:null,is_non_facility:true,incoming_evidence_number:'EV',invoice_number:null,invoice_date:null,shipper_name:'Supplier'};
   const items:any[]=[{id:1,incoming_good_id:7,incoming_good_company:1370,incoming_good_date:new Date(scope.date),item_type:'HIBE-M',item_code:'MACHINE',item_name:'Machine',hs_code:null,uom:'PCS',qty:new Prisma.Decimal('1.125'),currency:'IDR',amount:new Prisma.Decimal('123.4567')}];
@@ -212,7 +212,7 @@ for (const provider of providerCases) test(`production Send atomically retains $
         await assert.rejects(sendReceipt(db,actor,scope,1,invalid as any));
       }
       await assert.rejects(sendReceipt(db,{...actor,company:1380},scope,1,manual));
-      await assert.rejects(sendReceipt(db,{...actor,grants:{...actor.grants,canEdit:false}},scope,1,manual));
+      await assert.rejects(sendReceipt(db,{...actor,grants:{...actor.grants,canSend:false}},scope,1,manual));
       INSWIntegrationService.prototype.requestFrozenTransaction=async function(body:string){posts++;assert.equal(body,priorBody);assert.equal(control.send_state,'ARMED');return Response.json({status:true,code:'01'});};
       const originalTransaction=db.$transaction; const beforeControl=structuredClone(control);
       for(const fault of ['claim-commit','arm-commit','outcome-write']) {
@@ -241,8 +241,8 @@ for (const provider of providerCases) test(`production Send atomically retains $
         '@/lib/capital-goods-incoming/contracts':{ReceiptError,scopeFrom,expectedVersion},
         '@/lib/insw-queue/wms-coordination':{...coordination,resendWmsLog:async()=>{queueCalls++;return{status:'accepted'};}},
         'next/server':{NextResponse},'@/lib/prisma':{prisma:db},
-        '@/lib/insw-auth':{checkInswAuth:async(action:string)=>{assert.equal(action,'edit');return authenticated
-          ?{authenticated:true,session:{user:{id:actor.user}},grants:{canView:true,canCreate:false,canEdit:true}}
+        '@/lib/insw-auth':{checkInswAuth:async(action:string)=>{assert.equal(action,'send');return authenticated
+          ?{authenticated:true,session:{user:{id:actor.user}},grants:{canView:true,canCreate:false,canEdit:false,canDelete:true,canSend:true}}
           :{authenticated:false,response:NextResponse.json({},{status:403})};}},
         '@/lib/company-validation':{validateCompanyCode:()=>({success:true,companyCode:requestCompany})},
       };

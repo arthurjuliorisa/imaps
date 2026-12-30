@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { Prisma } from '@prisma/client';
 import { checkAuth } from '@/lib/api-auth';
+import { resolveOperatorGrants } from '@/lib/menu-auth';
 import { prisma } from '@/lib/prisma';
 import { validateCompanyCode, validateSEZCompany } from '@/lib/company-validation';
 import { validateScrapMasterIdentity } from '@/lib/scrap-validation';
@@ -52,6 +53,10 @@ export async function POST(_request: Request, { params }: RouteContext) {
     const companyValidation = validateCompanyCode((authCheck as any).session);
     if (!companyValidation.success) return companyValidation.response;
     const { companyCode } = companyValidation;
+    const grants = await resolveOperatorGrants((authCheck as any).session, '/customs/scrap-transactions');
+    if (!grants.canView || !grants.canSend) {
+      return NextResponse.json({ success: false, message: 'You do not have SEND permission for Scrap transactions.' }, { status: 403 });
+    }
 
     const sezValidation = await validateSEZCompany(companyCode);
     if (!sezValidation.success) return sezValidation.response;

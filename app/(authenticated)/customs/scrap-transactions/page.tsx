@@ -79,6 +79,18 @@ export default function ScrapTransactionsPage() {
   const [deleting, setDeleting] = useState(false);
   const [sendDialogOpen, setSendDialogOpen] = useState(false);
   const [sending, setSending] = useState(false);
+  const [canSendInsw, setCanSendInsw] = useState(false);
+  useEffect(() => {
+    let active = true;
+    setCanSendInsw(false);
+    if (session?.user?.id) {
+      fetch('/api/settings/access-menu/current-user-menus?grantsFor=/customs/scrap-transactions')
+        .then(async response => response.ok ? response.json() : null)
+        .then(grants => { if (active) setCanSendInsw(grants?.canSend === true); })
+        .catch(() => { if (active) setCanSendInsw(false); });
+    }
+    return () => { active = false; };
+  }, [session?.user?.id]);
   const [companyType, setCompanyType] = useState<string | null>(null);
   const [detailsDialogOpen, setDetailsDialogOpen] = useState(false);
   const [detailsLoading, setDetailsLoading] = useState(false);
@@ -174,7 +186,7 @@ export default function ScrapTransactionsPage() {
           <Tooltip title="View transaction details">
             <Button size="small" variant="text" startIcon={<VisibilityIcon />} onClick={() => handleView(params.row)}>View</Button>
           </Tooltip>
-          {viewMode === 'summary' && isSezCompany && (params.row.inswStatus === 'NOT_SENT' || params.row.inswStatus === 'FAILED') && params.row.inswTransactionId && (
+          {viewMode === 'summary' && isSezCompany && canSendInsw && (params.row.inswStatus === 'NOT_SENT' || params.row.inswStatus === 'FAILED') && params.row.inswTransactionId && (
             <Tooltip title={`Send the entire document header and all ${params.row.itemCount || 1} active item(s) to INSW`}>
               <Button
                 size="small"

@@ -12,7 +12,7 @@ import { project, statusBatch, statusHistoryDocumentPath } from '../lib/capital-
 import { foldedReference, JS_TRIM } from '../lib/capital-goods-incoming/namespace';
 import type { Actor } from '../lib/capital-goods-incoming/contracts';
 process.env.CG_IN_CUTOVER_VERIFIED = 'guards-drained-history-acl-uat'; process.env.CG_IN_ENABLED_COMPANIES = '1310,1370,1380';
-const actor: Actor = { company: 1370, user: 'offline', grants: { canView: true, canCreate: true, canEdit: true } };
+const actor: Actor = { company: 1370, user: 'offline', grants: { canView: true, canCreate: true, canEdit: true, canDelete: true, canSend: true } };
 const raw = (count = 1) => ({ wms_id: 'FI-1370-261202-001', incoming_date: '2026-12-02', owner: 1380,
   customs_document_type: 'N', ppkek_number: 'N', customs_registration_date: 'N', incoming_evidence_number: 'EV', invoice_number: null, invoice_date: null, shipper_name: 'Supplier',
   items: Array.from({ length: count }, (_, n) => ({ item_type: 'HIBE-M', item_code: `ITEM-${n}`, item_name: 'Machine', hs_code: null, uom: 'PCS', qty: '1.000', currency: 'IDR', amount: '0.0000' })) });

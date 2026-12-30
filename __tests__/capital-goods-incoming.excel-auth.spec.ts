@@ -30,12 +30,15 @@ test('1001 actual data rows and 101 groups rejected',async()=>{
  await assert.rejects(readWorkbook(Buffer.from(await book.xlsx.writeBuffer())));}
 });
 test('confirm rejects preview drift before DB writes and never allocates substitutes',async()=>{
- const buffer=Buffer.from(await workbookTemplate());const actor:Actor={company:1370,user:'offline',grants:{canView:true,canCreate:true,canEdit:true}};
+ const buffer=Buffer.from(await workbookTemplate());const actor:Actor={company:1370,user:'offline',grants:{canView:true,canCreate:true,canEdit:true,canDelete:true,canSend:true}};
  await assert.rejects(confirmWorkbook({} as never,actor,buffer,{workbookHash:'changed',groups:[{group:'receipt-1',reference:'FI-1370-261202-001'}]}),/PREVIEW_CHANGED/);
 });
 test('View is required alongside every command grant',()=>{
- for(const action of ['view','create','edit','submit','send'] as const)assert.equal(allowed({canView:false,canCreate:true,canEdit:true},action),false);
- assert.equal(allowed({canView:true,canCreate:true,canEdit:false},'create'),true);assert.equal(allowed({canView:true,canCreate:true,canEdit:false},'send'),false);
+ for(const action of ['view','create','edit','delete','submit','send'] as const)assert.equal(allowed({canView:false,canCreate:true,canEdit:true,canDelete:true,canSend:true},action),false);
+ assert.equal(allowed({canView:true,canCreate:true,canEdit:false,canDelete:true,canSend:true},'create'),true);assert.equal(allowed({canView:true,canCreate:true,canEdit:true,canDelete:true,canSend:false},'send'),false);
+ assert.equal(allowed({canView:true,canCreate:false,canEdit:false,canDelete:false,canSend:true},'send'),true);
+ assert.equal(allowed({canView:true,canCreate:true,canEdit:true,canDelete:false,canSend:true},'delete'),false);
+ assert.equal(allowed({canView:true,canCreate:true,canEdit:false,canDelete:true,canSend:true},'submit'),false);
 });
 test('server gate defaults disabled and Send requires its own company gate',()=>{
  assert.deepEqual(gates(1370,{}),{entry:false,send:false});assert.deepEqual(gates(1370,{CG_IN_ENABLED_COMPANIES:'1370',CG_IN_CUTOVER_VERIFIED:'guards-drained-history-acl-uat'}),{entry:true,send:false});
@@ -47,7 +50,7 @@ test('origin and scoped server grants cannot be supplied by request body',async(
  assert.throws(()=>assertOrigin(new Request(request,{headers:{}})));
  const globals=globalThis as any;
  for(const role of ['ADMIN','SUPER_ADMIN']){globals.__capitalSession={user:{id:'offline',role,companyCode:'1370'}};assert.equal((await authorize(request,'send')).company,1370);}
- globals.__capitalSession={user:{id:'offline',role:'USER',companyCode:'1370'}};globals.__capitalGrants={canView:false,canCreate:true,canEdit:true};await assert.rejects(authorize(request,'send'),/FORBIDDEN/);
+ globals.__capitalSession={user:{id:'offline',role:'USER',companyCode:'1370'}};globals.__capitalGrants={canView:false,canCreate:true,canEdit:true,canDelete:true,canSend:true};await assert.rejects(authorize(request,'send'),/FORBIDDEN/);
  globals.__capitalSession={user:{id:'offline',role:'ADMIN',companyCode:null}};await assert.rejects(authorize(request,'view'),/COMPANY_REQUIRED/);
 });
 
@@ -82,9 +85,9 @@ test('prefixed SpreadsheetML reproduces ExcelJS sheets exception and parses with
  assert.deepEqual(bytes,original);
  const {sha256}=await import('../lib/capital-goods-incoming/send');assert.equal(parsed.workbookHash,sha256(original.toString('base64')));
  const review={workbookHash:parsed.workbookHash,groups:[{group:'receipt-1',reference:'FI-1310-261202-002'}]};
- let checkedReference=false;await assert.rejects(confirmWorkbook({$transaction:async(fn:any)=>fn({$queryRaw:async(q:any)=>{assert.ok(q.values.some((v:any)=>Array.isArray(v)&&v[0]===review.groups[0].reference));checkedReference=true;return[{conflict:true}]}})} as never,{company:1310,user:'offline',grants:{canView:true,canCreate:true,canEdit:true}},bytes,review),/REFERENCE_HISTORY_CONFLICT/);assert.equal(checkedReference,true);
+ let checkedReference=false;await assert.rejects(confirmWorkbook({$transaction:async(fn:any)=>fn({$queryRaw:async(q:any)=>{assert.ok(q.values.some((v:any)=>Array.isArray(v)&&v[0]===review.groups[0].reference));checkedReference=true;return[{conflict:true}]}})} as never,{company:1310,user:'offline',grants:{canView:true,canCreate:true,canEdit:true,canDelete:true,canSend:true}},bytes,review),/REFERENCE_HISTORY_CONFLICT/);assert.equal(checkedReference,true);
  let reads=0;const db:any={$queryRaw:async()=>{reads++;return[{prefix:'FI-1310-261202-',maximum:'1'}]},$transaction:async(fn:any)=>{reads++;return fn({companies:{findMany:async()=>[{code:1310},{code:1370}]},item_types:{findMany:async()=>[{item_type_code:'HIBE-M'}]},insw_uom_mapping:{findMany:async()=>[{wms_uom:'PCS'}]},$queryRaw:async()=>[]});}};
- const actor:Actor={company:1310,user:'offline',grants:{canView:true,canCreate:true,canEdit:true}};
+ const actor:Actor={company:1310,user:'offline',grants:{canView:true,canCreate:true,canEdit:true,canDelete:true,canSend:true}};
  const preview=await previewWorkbook(db,actor,bytes);assert.equal(preview.errors.length,0);assert.equal(preview.receipts[0].reference,'FI-1310-261202-002');assert.equal(reads,2);
  await assert.rejects(confirmWorkbook({} as never,actor,bytes,{workbookHash:'changed',groups:[]}),/WORKBOOK_PREVIEW_CHANGED/);
 });

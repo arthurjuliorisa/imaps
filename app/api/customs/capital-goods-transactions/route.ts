@@ -93,6 +93,7 @@ export async function GET(request: Request) {
         OR 'IN' ILIKE $${paramIndex}
         OR COALESCE(ig.customs_document_type::varchar, '') ILIKE $${paramIndex}
         OR COALESCE(ig.ppkek_number, '') ILIKE $${paramIndex}
+        OR COALESCE(ig.wms_id, '') ILIKE $${paramIndex}
         OR COALESCE(ig.incoming_evidence_number, '') ILIKE $${paramIndex}
         OR COALESCE(ig.shipper_name, '') ILIKE $${paramIndex}
         OR COALESCE(igi.item_type, '') ILIKE $${paramIndex}
@@ -106,6 +107,7 @@ export async function GET(request: Request) {
         OR 'OUT' ILIKE $${paramIndex}
         OR COALESCE(og.customs_document_type::varchar, '') ILIKE $${paramIndex}
         OR COALESCE(og.ppkek_number, '') ILIKE $${paramIndex}
+        OR COALESCE(og.wms_id, '') ILIKE $${paramIndex}
         OR COALESCE(og.outgoing_evidence_number, '') ILIKE $${paramIndex}
         OR COALESCE(og.recipient_name, '') ILIKE $${paramIndex}
         OR COALESCE(ogi.item_type, '') ILIKE $${paramIndex}

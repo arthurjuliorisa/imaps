@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
-import { resolveMenuGrants } from '@/lib/menu-auth';
+import { resolveMenuGrants, resolveOperatorGrants } from '@/lib/menu-auth';
 
 /**
  * Menu structure for sidebar
@@ -18,6 +18,7 @@ interface MenuResponse {
   canCreate: boolean;
   canEdit: boolean;
   canDelete: boolean;
+  canSend: boolean;
 }
 
 /**
@@ -40,8 +41,12 @@ export async function GET(request: Request) {
       );
     }
 
-    if (new URL(request.url).searchParams.get('grantsFor') === '/insw/logs') {
+    const grantsFor = new URL(request.url).searchParams.get('grantsFor');
+    if (grantsFor === '/insw/logs') {
       return NextResponse.json(await resolveMenuGrants(session, '/insw/logs'));
+    }
+    if (grantsFor === '/customs/scrap-transactions') {
+      return NextResponse.json(await resolveOperatorGrants(session, grantsFor));
     }
 
     const userId = session.user.id;
@@ -67,6 +72,7 @@ export async function GET(request: Request) {
         canCreate: true,
         canEdit: true,
         canDelete: true,
+        canSend: true,
       }));
 
       // Additive navigation for existing installations; no destructive reseed or
@@ -75,7 +81,7 @@ export async function GET(request: Request) {
         const parent = allMenus.find(menu => menu.menu_name === 'Host to Host INSW' && !menu.parent_id);
         adminMenus.push({ id: 'admin-queue-settings', menuName: 'INSW Queue Settings',
           menuPath: '/insw/queue-settings', menuIcon: 'Settings', parentId: parent?.id ?? null,
-          menuOrder: 5, canView: true, canCreate: false, canEdit: true, canDelete: false });
+          menuOrder: 5, canView: true, canCreate: false, canEdit: true, canDelete: false, canSend: false });
       }
 
       return NextResponse.json(adminMenus);
@@ -113,6 +119,7 @@ export async function GET(request: Request) {
           canCreate: access.can_create,
           canEdit: access.can_edit,
           canDelete: access.can_delete,
+          canSend: access.can_send,
         };
       });
 

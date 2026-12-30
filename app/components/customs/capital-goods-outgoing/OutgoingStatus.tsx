@@ -18,7 +18,7 @@ export function outgoingTuple(row: CapitalGoodsTransaction) {
 }
 export const outgoingKey = (value: OutgoingDTO) => `${value.company}/${value.id}/${value.date}/${value.reference}`;
 export function useOutgoingStatuses(rows: CapitalGoodsTransaction[], company: string) {
-  const [state, setState] = useState<{ rows: CapitalGoodsTransaction[]; context: string; create: boolean; loaded: boolean; companyType?: string; receipts: Map<string, OutgoingDTO>; stale: Set<string>; error: string }>({ rows, context: company, create: false, loaded: false, receipts: new Map(), stale: new Set(), error: '' });
+  const [state, setState] = useState<{ rows: CapitalGoodsTransaction[]; context: string; create: boolean; canDelete: boolean; loaded: boolean; companyType?: string; receipts: Map<string, OutgoingDTO>; stale: Set<string>; error: string }>({ rows, context: company, create: false, canDelete: false, loaded: false, receipts: new Map(), stale: new Set(), error: '' });
   const current = useRef({ rows, company, generation: 0 });
   if (current.current.rows !== rows || current.current.company !== company) current.current = { rows, company, generation: current.current.generation + 1 };
   const scope = current.current;
@@ -27,11 +27,11 @@ export function useOutgoingStatuses(rows: CapitalGoodsTransaction[], company: st
     const controller = new AbortController();
     const generation = current.current.generation;
     const tuples = [...new Map(rows.flatMap(row => { const t = outgoingTuple(row); return t ? [[JSON.stringify(t), t] as const] : []; })).values()];
-    setState({ rows, context: company, create: false, loaded: false, receipts: new Map(), stale: new Set(), error: '' });
+    setState({ rows, context: company, create: false, canDelete: false, loaded: false, receipts: new Map(), stale: new Set(), error: '' });
     fetch('/api/customs/capital-goods-transactions/out/status', { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tuples }) })
       .then(r => readOutgoingResult(r))
-      .then(result => { if (!controller.signal.aborted && matches(generation)) setState({ rows, context: company, create: !!result.feature?.create, loaded: true, companyType: result.feature?.type, stale: new Set(), error: '', receipts: new Map(result.transactions.filter((r: { owned: boolean }) => r.owned).map((r: OutgoingDTO) => [`${r.id}/${r.date}/${r.reference}`, r])) }); })
-      .catch(e => { if (!controller.signal.aborted && matches(generation)) setState({ rows, context: company, create: false, loaded: false, receipts: new Map(), stale: new Set(), error: 'Unable to refresh OUT status. Reopen the transaction list.' }); });
+      .then(result => { if (!controller.signal.aborted && matches(generation)) setState({ rows, context: company, create: !!result.feature?.create, canDelete: !!result.feature?.delete, loaded: true, companyType: result.feature?.type, stale: new Set(), error: '', receipts: new Map(result.transactions.filter((r: { owned: boolean }) => r.owned).map((r: OutgoingDTO) => [`${r.id}/${r.date}/${r.reference}`, r])) }); })
+      .catch(e => { if (!controller.signal.aborted && matches(generation)) setState({ rows, context: company, create: false, canDelete: false, loaded: false, receipts: new Map(), stale: new Set(), error: 'Unable to refresh OUT status. Reopen the transaction list.' }); });
     return () => controller.abort();
   }, [rows, company]);
   const pending = useRef({ scope, keys: new Set<string>() });
@@ -62,7 +62,7 @@ export function useOutgoingStatuses(rows: CapitalGoodsTransaction[], company: st
     } finally { pendingKeys.delete(key); }
   };
   const visible = state.context === company && state.rows === rows;
-  return { ...state, receipts: visible ? state.receipts : new Map<string, OutgoingDTO>(), create: visible && state.create, loaded: visible && state.loaded, companyType: visible ? state.companyType : undefined, invalidate, refresh };
+  return { ...state, receipts: visible ? state.receipts : new Map<string, OutgoingDTO>(), create: visible && state.create, canDelete: visible && state.canDelete, loaded: visible && state.loaded, companyType: visible ? state.companyType : undefined, invalidate, refresh };
 }
 export function OutgoingStatus({ value, stale, invalidate, refresh, onEdit }: {
   value: OutgoingDTO; stale: boolean; invalidate: (v: OutgoingDTO) => boolean; refresh: (v: OutgoingDTO) => Promise<OutgoingDTO>;

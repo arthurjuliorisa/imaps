@@ -8,7 +8,7 @@ import { errorResponse } from '../lib/capital-goods-incoming/error-response';
 import { commandOutcome, errorMessage, readResult, requestMessage, uncertainRequest } from '../lib/capital-goods-incoming/error-messages';
 import { validateReceipt } from '../lib/capital-goods-incoming/validation';
 import { previewWorkbook, workbookTemplate } from '../lib/capital-goods-incoming/excel';
-const actor = { company: 1310, user: 'offline', grants: { canView: true, canCreate: true, canEdit: true } };
+const actor = { company: 1310, user: 'offline', grants: { canView: true, canCreate: true, canEdit: true, canDelete: true, canSend: true } };
 const raw = { wms_id: 'FI-1310-261202-001', incoming_date: '2026-12-02', owner: 1310, customs_document_type: 'N', ppkek_number: 'N', customs_registration_date: 'N', incoming_evidence_number: 'EV', invoice_number: null, invoice_date: null, shipper_name: 'Supplier', items: [{ item_type: 'HIBE-M', item_code: 'CODE', item_name: 'Machine', hs_code: null, uom: 'PCS', qty: '1', currency: 'IDR', amount: '0' }] };
 test('validation retains stable codes and adds only known field/item context', async () => {
   for (const [patch, code, field] of [[{ item_code: '' }, 'INVALID_RECEIPT', 'item_code'], [{ qty: '1e2' }, 'INVALID_DECIMAL', 'qty']] as const) {

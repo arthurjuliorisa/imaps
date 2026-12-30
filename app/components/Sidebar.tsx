@@ -67,6 +67,7 @@ interface ApiMenu {
   canCreate: boolean;
   canEdit: boolean;
   canDelete: boolean;
+  canSend: boolean;
 }
 
 // Map icon name to icon component

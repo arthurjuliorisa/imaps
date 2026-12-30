@@ -36,14 +36,14 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
       console.error('INSW log detail identity mismatch', { requestedId: id, returnedId: log.id.toString() });
       return NextResponse.json({ success: false, error: 'Log tidak ditemukan' }, { status: 404 });
     }
-    const eligible = authCheck.grants.canEdit ? await logResendEligibility(prisma, companyValidation.companyCode, [log]) : new Set<string>();
+    const eligible = authCheck.grants.canSend ? await logResendEligibility(prisma, companyValidation.companyCode, [log]) : new Set<string>();
     const attempt = log.queue_attempt_id ? await prisma.insw_queue_attempt.findFirst({
       where: { id: log.queue_attempt_id, queue: { company_code: companyValidation.companyCode } }, select: { queue_id: true } }) : null;
     const states = await currentQueueStates(prisma, companyValidation.companyCode, attempt ? [attempt.queue_id] : []);
     return NextResponse.json({ success: true, data: { ...log, id: log.id.toString(),
       attempt_history: attempt ? await attemptHistory(prisma, companyValidation.companyCode, attempt.queue_id) : null,
       queue_id: attempt?.queue_id ?? null, current_queue: attempt ? states.get(attempt.queue_id) : null,
-      can_resend: authCheck.grants.canEdit && eligible.has(logId.toString()) } });
+      can_resend: authCheck.grants.canSend && eligible.has(logId.toString()) } });
   } catch (error: any) {
     console.error('Error getting INSW log detail:', error);
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });

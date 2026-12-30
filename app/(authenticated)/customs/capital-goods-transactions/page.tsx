@@ -15,7 +15,8 @@ import {
   RemoveCircleOutline as RemoveIcon,
   UploadFile as UploadFileIcon,
   Search as SearchIcon,
-  Edit as EditIcon
+  Edit as EditIcon,
+  Delete as DeleteIcon
 } from '@mui/icons-material';
 import { DataGrid, GridColDef, GridRenderCellParams } from '@mui/x-data-grid';
 import { ReportLayout } from '@/app/components/customs/ReportLayout';
@@ -24,6 +25,8 @@ import { ExportButtons } from '@/app/components/customs/ExportButtons';
 import { AddOutCapitalGoodsDialog } from '@/app/components/customs/AddOutCapitalGoodsDialog';
 import { ImportCeisaExcelDialog } from '@/app/components/customs/ImportCeisaExcelDialog';
 import { EditCapitalGoodsTransactionDialog } from '@/app/components/customs/EditCapitalGoodsTransactionDialog';
+import { DeleteCapitalGoodsDialog } from '@/app/components/customs/DeleteCapitalGoodsDialog';
+import { isLegacyManualReference } from '@/lib/capital-goods-delete/contracts';
 import { useToast } from '@/app/components/ToastProvider';
 import { exportToExcel, exportToPDF, formatDate } from '@/lib/exportUtils';
 import { formatQty } from '@/lib/utils/format';
@@ -102,6 +105,19 @@ export default function CapitalGoodsTransactionsPage() {
     return t ? outgoingStatus.receipts.get(`${t.id}/${t.outgoing_date}/${t.reference}`) : undefined;
   };
   const selectedOutgoing = outgoingFor(selectedTransaction);
+  const [deleteRow, setDeleteRow] = useState<CapitalGoodsTransaction | null>(null);
+  // Presentation only: the server checks permission, lock, history and stock again.
+  const deletable = (row: CapitalGoodsTransaction) => {
+    if (row.transactionType === 'IN') {
+      const t = receiptTuple(row);
+      const value = t ? incomingStatus.receipts.get(`${t.id}/${t.incoming_date}/${t.reference}`) : undefined;
+      if (value) return value.actions.delete && !incomingStatus.stale.has(receiptKey(value));
+      return incomingStatus.loaded && incomingStatus.canDelete && isLegacyManualReference('IN', row.wmsId ?? '');
+    }
+    const value = outgoingFor(row);
+    if (value) return value.actions.delete && !outgoingStatus.stale.has(outgoingKey(value));
+    return outgoingStatus.loaded && outgoingStatus.canDelete && isLegacyManualReference('OUT', row.wmsId ?? '');
+  };
 
   const columns: GridColDef[] = [
     {
@@ -148,7 +164,7 @@ export default function CapitalGoodsTransactionsPage() {
     {
       field: 'actions',
       headerName: 'Actions',
-      width: 330,
+      width: 370,
       sortable: false,
       filterable: false,
       align: 'center',
@@ -179,6 +195,13 @@ export default function CapitalGoodsTransactionsPage() {
               </Tooltip>
 
             </>
+          )}
+          {deletable(params.row) && (
+            <Tooltip title="Delete">
+              <IconButton size="small" sx={{ width: 36, height: 36 }} color="error" aria-label="Delete" onClick={() => setDeleteRow(params.row)}>
+                <DeleteIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
           )}
         </Box>
       ),
@@ -234,6 +257,13 @@ export default function CapitalGoodsTransactionsPage() {
 
   const handleDialogSuccess = () => {
     fetchData();
+  };
+
+  const handleDeleted = (count: number) => {
+    setDeleteRow(null);
+    // Do not stay on a page that the deletion emptied.
+    if (count >= data.length && paginationModel.page > 0) setPaginationModel(prev => ({ ...prev, page: prev.page - 1 }));
+    else fetchData();
   };
 
   const handleEdit = (transaction: CapitalGoodsTransaction) => {
@@ -488,7 +518,7 @@ export default function CapitalGoodsTransactionsPage() {
         onSuccess={handleDialogSuccess}
       />
 
-
+      {deleteRow && <DeleteCapitalGoodsDialog key={deleteRow.id} row={deleteRow} onClose={() => setDeleteRow(null)} onDeleted={handleDeleted} />}
     </ReportLayout>
   );
 }

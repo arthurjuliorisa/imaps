@@ -34,12 +34,12 @@ function editor(fetcher: (url: string, init?: RequestInit) => Promise<any>) {
   return { render };
 }
 const initial = [
-  { menuId: 'insw', canView: false, canCreate: true, canEdit: false, canDelete: true },
-  { menuId: 'unrelated', canView: true, canCreate: false, canEdit: true, canDelete: false },
+  { menuId: 'insw', canView: false, canCreate: true, canEdit: false, canDelete: true, canSend: false },
+  { menuId: 'unrelated', canView: true, canCreate: false, canEdit: true, canDelete: false, canSend: true },
 ];
 const response = (data: any, ok = true) => ({ ok, json: async () => data });
 
-test('editor load and unchanged save preserve all four flags and unrelated assignments', async () => {
+test('editor load and unchanged save preserve all five flags and unrelated assignments', async () => {
   let saved: any;
   const view = editor(async (_url, init) => {
     if (init?.method === 'POST') { saved = JSON.parse(String(init.body)); return response({}); }
@@ -49,7 +49,7 @@ test('editor load and unchanged save preserve all four flags and unrelated assig
   await page.fetchUserPermissions('A'); page = view.render();
   await page.handleSave();
   expect(saved).toEqual({ userId: 'A', permissions: initial });
-  for (const field of ['canView', 'canCreate', 'canEdit', 'canDelete']) {
+  for (const field of ['canView', 'canCreate', 'canEdit', 'canDelete', 'canSend']) {
     const before = structuredClone(page.permissions);
     page.handleTogglePermission('insw', field); page = view.render();
     expect(page.permissions).toEqual({ ...before, insw: { ...before.insw, [field]: !before.insw[field] } });

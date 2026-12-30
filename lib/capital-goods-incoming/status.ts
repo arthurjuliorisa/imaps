@@ -23,15 +23,16 @@ export function project(o: Owned, scope: Scope, actor: Actor, active: boolean, c
   return { ...scope, version: c.version, stock: c.stock_state, locked: !!c.lock_kind, send, reason,
     receipt: sourceInput(o), actions: {
       edit: gate.entry && active && edit && !legacy && unlocked && c.stock_state === 'COMPLETE',
+      delete: gate.entry && active && view && actor.grants.canDelete && !legacy && unlocked && c.stock_state === 'COMPLETE',
       stockRetry: gate.entry && active && edit && c.stock_state !== 'COMPLETE',
       submit: gate.entry && active && businessEligible && edit && actor.grants.canCreate && !legacy && unlocked && actor.company === 1310,
-      send: gate.send && configured && active && businessEligible && edit && actor.grants.canCreate && !legacy && unlocked && !conflict && c.stock_state === 'COMPLETE' && [1370,1380].includes(actor.company),
+      send: gate.send && configured && active && businessEligible && view && actor.grants.canSend && !legacy && unlocked && !conflict && c.stock_state === 'COMPLETE' && [1370,1380].includes(actor.company),
     } };
 }
 export async function statusBatch(db: PrismaClient, actor: Actor, scopes: Scope[]) {
   if (!actor.grants.canView) fail('FORBIDDEN', 403);
   if (scopes.length > 100 || scopes.some(s => s.company !== actor.company)) fail('BATCH_LIMIT_OR_SCOPE', 400);
-  const feature = { ...gates(actor.company), create: gates(actor.company).entry && actor.grants.canCreate && actor.grants.canView };
+  const feature = { ...gates(actor.company), create: gates(actor.company).entry && actor.grants.canCreate && actor.grants.canView, delete: actor.grants.canDelete };
   if (!scopes.length) {
     const company = await db.companies.findUnique({ where: { code: actor.company }, select: { status: true, deleted_at: true } });
     return { feature: { ...feature, create: feature.create && company?.status === 'ACTIVE' && !company.deleted_at }, receipts: [] };
@@ -65,12 +66,12 @@ export async function statusBatch(db: PrismaClient, actor: Actor, scopes: Scope[
     }
     // Only an unlocked receipt that can offer Submit or Send needs live eligibility.
     // Locked receipts use the control and current tracking row for delivery status.
-    const submit = actor.company === 1310 && feature.entry && company?.company_type === 'BZ';
+    const submit = actor.company === 1310 && feature.entry && company?.company_type === 'BZ' && actor.grants.canCreate && actor.grants.canEdit;
     let send = false;
-    if (feature.send && company?.company_type === 'SEZ') {
+    if (feature.send && company?.company_type === 'SEZ' && actor.grants.canSend) {
       try { resolveInswCompanyConfig(actor.company); send = true; } catch { /* Send unavailable */ }
     }
-    const candidates = active && actor.grants.canCreate && actor.grants.canEdit && (submit || send) ? local.filter(scope => {
+    const candidates = active && (submit || send) ? local.filter(scope => {
       const key = `${scope.id}/${scope.date}`;
       const c = controlMap.get(key)!;
       const group = itemMap.get(key);
