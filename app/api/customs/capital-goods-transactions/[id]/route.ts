@@ -1,6 +1,8 @@
 import { planOutgoingStock, refreshOutgoingStock } from '@/lib/capital-goods-outgoing/stock';
 import { authorize, errorResponse, ReceiptError, managedEvidenceNumber, fail, scopeFrom, type Control } from '@/lib/capital-goods-outgoing/contracts';
 import { mutationControl, bumpVersion } from '@/lib/capital-goods-outgoing/lifecycle';
+import { deleteItems, previewDelete, deleteErrorResponse } from '@/lib/capital-goods-delete/service';
+import type { Direction } from '@/lib/capital-goods-delete/contracts';
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { checkAuth } from '@/lib/api-auth';
@@ -329,196 +331,45 @@ export async function PUT(
   }
 }
 
-/**
- * DELETE /api/customs/capital-goods-transactions/[id]
- * Soft delete a capital goods transaction
- *
- * ID format: OUT-{id}-{item_code}-{index}
- * Capital goods transactions only come from outgoing_goods table
- */
-export async function DELETE(
-  request: Request,
-  { params }: { params: Promise<{ id: string }> }
-) {
+/** Accepts the list row ID: IN-{id}-... or OUT-{id}-... */
+function deleteTarget(company: number, rowId: string, input: { date?: unknown; reference?: unknown }) {
+  const match = /^(IN|OUT)-([1-9]\d*)-/.exec(rowId);
+  if (!match) return fail('INVALID_TRANSACTION_ID', 400);
+  return { direction: match[1] as Direction, scope: scopeFrom(company, match[2], { outgoing_date: input.date, reference: input.reference }) };
+}
+
+/** GET /api/customs/capital-goods-transactions/[id]?date=&reference=
+ * Items of the document and whether it can be deleted. Read only. */
+export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
-    const authCheck = await checkAuth();
-    if (!authCheck.authenticated) {
-      return authCheck.response;
-    }
+    const actor = await authorize(request, 'delete');
+    const query = new URL(request.url).searchParams;
+    const { direction, scope } = deleteTarget(actor.company, (await params).id, { date: query.get('date'), reference: query.get('reference') });
+    return NextResponse.json(await previewDelete(prisma, actor, direction, scope));
+  } catch (error) {
+    return deleteErrorResponse(error);
+  }
+}
 
-    const { session } = authCheck as { authenticated: true; session: any };
-
-    // Validate company code
-    const companyValidation = validateCompanyCode(session);
-    if (!companyValidation.success) {
-      return companyValidation.response;
-    }
-    const { companyCode } = companyValidation;
-
-    const { id } = await params;
-    const transactionId = id;
-
-    // Parse the ID to extract the actual DB ID
-    // Format: OUT-{id}-{item_code}-{index}
-    if (!transactionId.startsWith('OUT-')) {
-      return NextResponse.json(
-        { message: 'Invalid transaction ID format' },
-        { status: 400 }
-      );
-    }
-
-    const parts = transactionId.replace('OUT-', '').split('-');
-    const actualId = parseInt(parts[0], 10);
-
-    if (isNaN(actualId)) {
-      return NextResponse.json(
-        { message: 'Invalid transaction ID' },
-        { status: 400 }
-      );
-    }
-
-    // Check if transaction exists and belongs to the company
-    const transaction = await prisma.outgoing_goods.findFirst({
-      where: {
-        id: actualId,
-        company_code: companyCode,
-        deleted_at: null,
-      },
-    });
-
-    if (!transaction) {
-      return NextResponse.json(
-        { message: 'Transaction not found or already deleted' },
-        { status: 404 }
-      );
-    }
-
-    const [control] = await prisma.$queryRaw<Control[]>`SELECT * FROM capital_goods_outgoing_controls WHERE company_code = ${companyCode} AND outgoing_good_id = ${actualId}`;
-    const actor = control ? await authorize(request, 'edit') : undefined;
-    const body = control ? await request.json().catch(() => ({})) : {};
-    if (control && (control.lock_kind || control.send_state !== 'NONE' || control.version !== body.version)) fail('EDIT_NOT_ALLOWED');
-
-    // Execute delete with snapshot recalculation
-    const snapshotItemsDelete: Array<{ itemType: string; itemCode: string; itemName: string; uom: string; date: Date }> = [];
-    
-    const result = await prisma.$transaction(async (tx) => {
-      const owned = await mutationControl(tx, companyCode, actualId, body, actor);
-      if (owned) await bumpVersion(tx, scopeFrom(companyCode, String(actualId), body), owned.control.version, actor!.user);
-      // Get the item details before soft delete for snapshot calculation
-      const items = await tx.outgoing_good_items.findMany({
-        where: {
-          outgoing_good_id: actualId,
-          outgoing_good_company: companyCode,
-          deleted_at: null,
-        },
-      });
-
-      // Soft delete the record
-      await tx.outgoing_goods.update({
-        where: { id: actualId },
-        data: { deleted_at: new Date() },
-      });
-
-      // IMPORTANT: Also soft delete all child items to maintain data consistency
-      // This ensures snapshot calculation won't include deleted transaction items
-      if (items.length > 0) {
-        await tx.outgoing_good_items.updateMany({
-          where: {
-            outgoing_good_id: actualId,
-            outgoing_good_company: companyCode,
-            deleted_at: null,
-          },
-          data: { deleted_at: new Date() },
-        });
-      }
-
-      // Collect snapshot items for direct calculation
-      for (const item of items) {
-        snapshotItemsDelete.push({
-          itemType: item.item_type,
-          itemCode: item.item_code,
-          itemName: item.item_name,
-          uom: item.uom,
-          date: transaction.outgoing_date,
-        });
-      }
-
-      return { date: transaction.outgoing_date };
-    }, {
-      isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
-      timeout: 30000,
-    });
-
-    // Execute direct snapshot recalculation (outside transaction, non-blocking)
-    if (snapshotItemsDelete.length > 0) {
-      (async () => {
-        for (const item of snapshotItemsDelete) {
-          try {
-            // Step 1: Upsert snapshot for the delete date
-            await prisma.$executeRawUnsafe(
-              'SELECT upsert_item_stock_snapshot($1::int, $2::varchar, $3::varchar, $4::varchar, $5::varchar, $6::date)',
-              companyCode,
-              item.itemType,
-              item.itemCode,
-              item.itemName,
-              item.uom,
-              item.date
-            );
-            console.log('[API Info] Direct snapshot calculation executed', {
-              companyCode,
-              itemType: item.itemType,
-              itemCode: item.itemCode,
-              date: item.date.toISOString().split('T')[0],
-            });
-
-            // Step 2: Cascade recalculate snapshots for all future dates
-            // This ensures all forward-looking balance updates when deleting transactions
-            await prisma.$executeRawUnsafe(
-              'SELECT recalculate_item_snapshots_from_date($1::int, $2::varchar, $3::varchar, $4::date)',
-              companyCode,
-              item.itemType,
-              item.itemCode,
-              item.date
-            );
-            console.log('[API Info] Cascaded snapshot recalculation executed', {
-              companyCode,
-              itemType: item.itemType,
-              itemCode: item.itemCode,
-              fromDate: item.date.toISOString().split('T')[0],
-            });
-          } catch (snapshotError) {
-            console.error('[API Error] Snapshot calculation failed', {
-              companyCode,
-              itemType: item.itemType,
-              itemCode: item.itemCode,
-              date: item.date.toISOString().split('T')[0],
-              errorMessage: snapshotError instanceof Error ? snapshotError.message : String(snapshotError),
-            });
-          }
-        }
-      })().catch(err => console.error('[API Error] Background snapshot task failed:', err));
-    }
-
-    // Log activity
+/** DELETE /api/customs/capital-goods-transactions/[id]
+ * Soft delete selected items of one manually entered IN or OUT document.
+ * The header is deleted with its last item. Stock is recalculated in the same transaction. */
+export async function DELETE(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  try {
+    const actor = await authorize(request, 'delete');
+    const body = await request.json().catch(() => ({})) ?? {};
+    const { direction, scope } = deleteTarget(actor.company, (await params).id, body);
+    const result = await deleteItems(prisma, actor, direction, scope, body.version, body.itemIds);
     await logActivity({
       action: 'DELETE_CAPITAL_GOODS_TRANSACTION',
-      description: `Deleted capital goods transaction ID: ${transactionId}`,
+      description: `Deleted ${result.documentDeleted ? 'document' : `${result.deleted.length} item(s) from`} Capital Goods ${direction} ${result.reference}`,
       status: 'success',
-      metadata: {
-        transactionId,
-        companyCode,
-      },
+      companyCode: actor.company,
+      metadata: { direction, reference: result.reference, date: scope.date, transactionId: scope.id,
+        documentDeleted: result.documentDeleted, items: result.deleted },
     });
-
-    return NextResponse.json({
-      message: 'Transaction deleted successfully',
-    });
+    return NextResponse.json(result);
   } catch (error) {
-    if (error instanceof ReceiptError) return errorResponse(error);
-    console.error('[API Error] Failed to delete capital goods transaction:', error);
-    return NextResponse.json(
-      { message: 'Error deleting transaction' },
-      { status: 500 }
-    );
+    return deleteErrorResponse(error);
   }
 }

@@ -18,7 +18,7 @@ import { sha256 } from '../lib/capital-goods-incoming/send';
 import { logResendEligibility } from '../lib/insw-log-actions';
 
 const scope = { company: 1370, id: 7, date: '2026-12-05', reference: 'FO-1370-261205-001' };
-const actor = { company: 1370, user: 'offline', grants: { canView: true, canCreate: true, canEdit: true } };
+const actor = { company: 1370, user: 'offline', grants: { canView: true, canCreate: true, canEdit: true, canDelete: true, canSend: true } };
 const saveKey = '11111111-1111-4111-8111-111111111111';
 function loadRoute(path: string, imports: Record<string, unknown>) {
   const exports: any = {};
@@ -127,7 +127,7 @@ test('missing child coverage, wrong ownership, stale versions, BZ and permission
     if (fault === 'BZ') f.type('BZ');
     assert.notEqual((await sendOutgoing(f.db, actor, scope, 1)).state, 'SUCCESS');
   }
-  await assert.rejects(sendOutgoing(fixture().db, { ...actor, grants: { ...actor.grants, canEdit: false } }, scope, 1));
+  await assert.rejects(sendOutgoing(fixture().db, { ...actor, grants: { ...actor.grants, canSend: false } }, scope, 1));
   await assert.rejects(sendOutgoing(fixture().db, { ...actor, company: 1310 }, scope, 1));
   assert.equal(posts.length, 0);
 }));
@@ -336,6 +336,7 @@ test('managed edit selects exact child, preserves the immutable reference, and e
   const execute = f.tx.$executeRaw;
   f.tx.$executeRaw = async (q: any, ...args: any[]) => (q.sql ?? '').includes('UPDATE stock_daily_snapshot') ? JSON.parse(q.values[0]).length : execute(q, ...args);
   const route = loadRoute('app/api/customs/capital-goods-transactions/[id]/route.ts', {
+    '@/lib/capital-goods-delete/service': {},
     '@/lib/capital-goods-outgoing/contracts': { ...contracts, authorize: async () => actor },
     '@/lib/capital-goods-outgoing/stock': stock,
     '@/lib/capital-goods-outgoing/lifecycle': await import('../lib/capital-goods-outgoing/lifecycle'),
@@ -351,8 +352,6 @@ test('managed edit selects exact child, preserves the immutable reference, and e
   assert.equal((await put(body)).status, 200); assert.equal(checked.length, 0); assert.equal(stockFixture.queries[0].input[0].item_code, 'MACHINE-2'); assert.equal(updates[1].where.id, 2); assert.equal('wms_id' in updates[0].data, false);
   const before = updates.length; f.control.lock_kind = 'SEZ'; f.control.send_state = 'SUCCESS';
   assert.equal((await put(body)).status, 409); assert.equal(updates.length, before);
-  const deleted = await route.DELETE(new Request('https://offline.invalid/api/customs/capital-goods-transactions/OUT-7-MACHINE-2-1', { method: 'DELETE', body: JSON.stringify(body) }), { params: Promise.resolve({ id: 'OUT-7-MACHINE-2-1' }) });
-  assert.equal(deleted.status, 409); assert.equal(updates.length, before);
   f.control.lock_kind = null; f.control.send_state = 'NONE';
   assert.equal((await put({ ...body, itemId: undefined })).status, 400); assert.equal(updates.length, before);
 });
@@ -508,6 +507,7 @@ async function managedEditHarness(persisted = '10') {
     try { return await fn(f.tx); } catch (e) { f.items[1].qty = before.qty; f.control.version = before.version; state.writes = before.writes; state.refresh = before.refresh; throw e; }
   };
   const route = loadRoute('app/api/customs/capital-goods-transactions/[id]/route.ts', {
+    '@/lib/capital-goods-delete/service': {},
     '@/lib/capital-goods-outgoing/stock': stock, '@/lib/capital-goods-outgoing/contracts': { ...contracts, authorize: async () => actor },
     '@/lib/capital-goods-outgoing/lifecycle': await import('../lib/capital-goods-outgoing/lifecycle'),
     'next/server': { NextResponse }, '@/lib/prisma': { prisma: f.db }, '@prisma/client': { Prisma },

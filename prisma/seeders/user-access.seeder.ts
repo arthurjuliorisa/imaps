@@ -27,6 +27,7 @@ export async function seedUserAccessMenus() {
           can_create: true,
           can_edit: true,
           can_delete: true,
+          can_send: true,
         },
         create: {
           user_id: adminUser.id,
@@ -35,6 +36,7 @@ export async function seedUserAccessMenus() {
           can_create: true,
           can_edit: true,
           can_delete: true,
+          can_send: true,
         },
       });
       grantedCount++;

@@ -24,6 +24,7 @@ import { useSearchParams } from 'next/navigation';
 interface MenuItem {
   id: string;
   label: string;
+  path?: string | null;
   children?: MenuItem[];
 }
 
@@ -38,6 +39,7 @@ interface Permission {
   canCreate: boolean;
   canEdit: boolean;
   canDelete: boolean;
+  canSend: boolean;
 }
 
 export default function AccessMenuPage() {
@@ -51,7 +53,9 @@ export default function AccessMenuPage() {
   const [permissionsLoading, setPermissionsLoading] = useState(false);
   const [loadedUserId, setLoadedUserId] = useState<string | null>(null);
   const permissionRequestVersion = useRef(0);
-  const permissionFields = ['canView', 'canCreate', 'canEdit', 'canDelete'] as const;
+  const permissionFields = ['canView', 'canCreate', 'canEdit', 'canDelete', 'canSend'] as const;
+  // Menus with their own Send to INSW or Resend button.
+  const sendMenus = ['/customs/capital-goods-transactions', '/customs/scrap-transactions', '/insw/logs'];
   const [loading, setLoading] = useState(false);
   const [menusLoading, setMenusLoading] = useState(true);
   const [usersLoading, setUsersLoading] = useState(true);
@@ -150,6 +154,7 @@ export default function AccessMenuPage() {
         return {
           id: item.id,
           label: item.menu_name,
+          path: item.menu_path,
           children: item.children && Array.isArray(item.children) && item.children.length > 0
             ? mapMenuItems(item.children, depth + 1, newVisited)
             : undefined,
@@ -204,12 +209,15 @@ export default function AccessMenuPage() {
   const fetchUsers = async (isMounted: boolean = true) => {
     setUsersLoading(true);
     try {
-      const response = await fetch('/api/settings/users');
-      if (!response.ok) throw new Error('Failed to fetch users');
-      const data = await response.json();
-
-      // Handle multiple API response formats: direct array, { data: [] }, { users: [] }
-      const usersArray = Array.isArray(data) ? data : (data.data || data.users || []);
+      // The API returns one page at a time (at most 100 users), so load every page.
+      const usersArray: any[] = [];
+      for (let page = 1, totalPages = 1; page <= totalPages; page++) {
+        const response = await fetch(`/api/settings/users?page=${page}&limit=100`);
+        if (!response.ok) throw new Error('Failed to fetch users');
+        const data = await response.json();
+        usersArray.push(...data.data);
+        totalPages = data.pagination.totalPages;
+      }
       const userOptions = usersArray.map((user: any) => ({
         id: user.id,
         label: user.username,
@@ -245,7 +253,7 @@ export default function AccessMenuPage() {
       const permissionsArray = Array.isArray(data) ? data : (data.data || data.permissions || []);
       permissionsArray.forEach((perm: Permission) => {
         permissionsMap[perm.menuId] = {
-          canView: perm.canView, canCreate: perm.canCreate, canEdit: perm.canEdit, canDelete: perm.canDelete,
+          canView: perm.canView, canCreate: perm.canCreate, canEdit: perm.canEdit, canDelete: perm.canDelete, canSend: perm.canSend ?? false,
         };
       });
       if (version !== permissionRequestVersion.current) return;
@@ -265,7 +273,7 @@ export default function AccessMenuPage() {
     setPermissions((prev) => ({
       ...prev,
       [menuId]: {
-        ...(prev[menuId] ?? { canView: false, canCreate: false, canEdit: false, canDelete: false }),
+        ...(prev[menuId] ?? { canView: false, canCreate: false, canEdit: false, canDelete: false, canSend: false }),
         [field]: !prev[menuId]?.[field],
       },
     }));
@@ -313,7 +321,7 @@ export default function AccessMenuPage() {
       borderRadius: 2, border: `1px solid ${alpha(theme.palette.primary.main, 0.08)}` }}>
       <Typography fontWeight={depth ? 500 : 700}>{item.label}</Typography>
       <Stack direction="row" flexWrap="wrap">
-        {permissionFields.map((field) => <FormControlLabel key={field}
+        {permissionFields.filter(field => field !== 'canSend' || sendMenus.includes(item.path ?? '')).map((field) => <FormControlLabel key={field}
           label={field.slice(3).toUpperCase()}
           control={<Checkbox size="small" checked={permissions[item.id]?.[field] ?? false}
             inputProps={{ 'aria-label': `${item.label} ${field.slice(3).toUpperCase()}` }}
@@ -369,7 +377,7 @@ export default function AccessMenuPage() {
               </Typography>
 
               <Typography variant="body2" color="text.secondary">
-                VIEW controls menu visibility. INSW uses CREATE for submissions and EDIT for recovery.
+                VIEW controls menu visibility. SEND controls the Send to INSW and Resend buttons, separately from EDIT.
               </Typography>
               <FormGroup>
                 {menuItems.map((item) => renderPermissionMenu(item))}

@@ -14,7 +14,7 @@ export async function statusBatch(db: PrismaClient, actor: Actor, scopes: Scope[
       tx.companies.findUnique({ where: { code: actor.company } }),
     ]);
     const active = !!company && company.status === 'ACTIVE' && !company.deleted_at;
-    const feature = { create: active && actor.grants.canCreate, type: company?.company_type };
+    const feature = { create: active && actor.grants.canCreate, delete: actor.grants.canDelete, type: company?.company_type };
     if (!controls.length) return { feature, transactions: unique.map(s => ({ ...s, owned: false })) };
     const ids = [...new Set(controls.map(c => c.outgoing_good_id))];
     const [headers, items] = await Promise.all([
@@ -36,7 +36,7 @@ export async function statusBatch(db: PrismaClient, actor: Actor, scopes: Scope[
       const o = { control, header, items: group };
       owned.set(k, o); documents.set(k, sourceInput(o));
     }
-    const actionable = active && actor.grants.canCreate && actor.grants.canEdit && company?.company_type === 'SEZ'
+    const actionable = active && actor.grants.canSend && company?.company_type === 'SEZ'
       ? unique.filter(s => { const c = owned.get(`${s.id}/${s.date}`)?.control; return c && !c.lock_kind && c.send_state === 'NONE'; }) : [];
     const values = actionable.map(s => documents.get(`${s.id}/${s.date}`)!);
     const invalid = new Set<number>();
@@ -48,10 +48,11 @@ export async function statusBatch(db: PrismaClient, actor: Actor, scopes: Scope[
       const k = `${s.id}/${s.date}`, o = owned.get(k);
       if (!o) return { ...s, owned: false as const };
       const c = o.control;
-      const editable = !c.lock_kind && c.send_state === 'NONE' && actor.grants.canEdit;
+      const unlocked = !c.lock_kind && c.send_state === 'NONE';
+      const editable = unlocked && actor.grants.canEdit;
       return { ...s, owned: true, version: c.version, locked: !!c.lock_kind, send: c.send_state,
         reason: conflicts.has(k) ? 'DELIVERY_HISTORY_REVIEW_REQUIRED' : c.outcome_code,
-        document: documents.get(k)!, actions: { edit: editable, delete: editable,
+        document: documents.get(k)!, actions: { edit: editable, delete: unlocked && actor.grants.canDelete,
           send: checked.has(k) && !conflicts.has(k), submit: editable && active && actor.grants.canCreate && company?.company_type === 'BZ' } } satisfies OutgoingDTO;
     });
     return { feature, transactions };

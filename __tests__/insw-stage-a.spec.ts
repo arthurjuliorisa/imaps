@@ -260,7 +260,7 @@ function route(db: any, authenticated = true, body: unknown = { reason: 'reviewe
   const exports: any = {};
   const imports: any = { '@/lib/capital-goods-incoming/send': {}, '@/lib/capital-goods-incoming/contracts': { ReceiptError: class extends Error {} }, '@/lib/insw-queue/wms-coordination': coordination, 'next/server': { NextResponse },
     '@/lib/prisma': { prisma: db }, '@/lib/insw-auth': { checkInswAuth: async (action: string) => {
-      expect(action).toBe('edit'); return authenticated ? { authenticated: true, session: { user: { id: 'op' } } }
+      expect(action).toBe('send'); return authenticated ? { authenticated: true, session: { user: { id: 'op' } } }
         : { authenticated: false, response: NextResponse.json({}, { status: 403 }) };
     } }, '@/lib/company-validation': { validateCompanyCode: () => ({ success: true, companyCode: 1370 }) } };
   vm.runInNewContext(ts.transpileModule(readFileSync('app/api/insw/logs/[id]/resend/route.ts', 'utf8'),

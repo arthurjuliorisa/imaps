@@ -11,7 +11,7 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const authCheck = await checkInswAuth('edit');
+    const authCheck = await checkInswAuth('send');
     if (!authCheck.authenticated) {
       return authCheck.response;
     }

@@ -3,9 +3,17 @@ import { checkAuth } from '../api-auth';
 import { resolveMenuGrants } from '../menu-auth';
 import { getAllowedOrigins } from '../security/request-origin';
 import { fail, type Actor, type Grants } from './contracts';
-export type Action = 'view' | 'create' | 'edit' | 'submit' | 'send';
+export type Action = 'view' | 'create' | 'edit' | 'delete' | 'submit' | 'send';
 export function allowed(g: Grants, action: Action): boolean {
-  return g.canView && (action === 'view' || (action === 'create' ? g.canCreate : action === 'edit' ? g.canEdit : g.canCreate && g.canEdit));
+  if (!g.canView) return false;
+  switch (action) {
+    case 'view': return true;
+    case 'create': return g.canCreate;
+    case 'edit': return g.canEdit;
+    case 'delete': return g.canDelete;
+    case 'send': return g.canSend;
+    case 'submit': return g.canCreate && g.canEdit;
+  }
 }
 export function gates(company: number, env: Record<string, string | undefined> = process.env) {
   const member = (key: string) => (env[key] ?? '').split(',').some(v => v === String(company));
@@ -38,7 +46,7 @@ export async function authorize(request: Request, action: Action): Promise<Actor
   const company = Number(session.user.companyCode);
   if (!Number.isSafeInteger(company) || ![1310, 1370, 1380].includes(company)) fail('COMPANY_REQUIRED', 403);
   const grants = ['ADMIN', 'SUPER_ADMIN'].includes(session.user.role)
-    ? { canView: true, canCreate: true, canEdit: true } : await resolveMenuGrants(session, '/customs/capital-goods-transactions');
+    ? { canView: true, canCreate: true, canEdit: true, canDelete: true, canSend: true } : await resolveMenuGrants(session, '/customs/capital-goods-transactions');
   if (!allowed(grants, action)) fail('FORBIDDEN', 403);
   return { company, user: String(session.user.id), grants };
 }

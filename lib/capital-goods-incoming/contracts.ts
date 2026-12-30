@@ -3,7 +3,7 @@ export class ReceiptError extends Error {
 }
 export function fail(code: string, status = 409, context?: { field?: string; item?: number; receipt?: number; row?: number; group?: string; column?: string; value?: string }): never { throw new ReceiptError(code, status, context); }
 export type Scope = { company: number; id: number; date: string; reference: string };
-export type Grants = { canView: boolean; canCreate: boolean; canEdit: boolean };
+export type Grants = { canView: boolean; canCreate: boolean; canEdit: boolean; canDelete: boolean; canSend: boolean };
 export type Actor = { company: number; user: string; grants: Grants };
 export type SendState = 'NONE' | 'CLAIMED' | 'FROZEN' | 'ARMED' | 'SUCCESS' | 'REJECTED' | 'UNKNOWN' | 'REPAIR_NEEDED' | 'PREP_FAILED';
 export type StockKey = { company: number; type: string; code: string; uom: string; name: string; date: string; version: number };
@@ -21,7 +21,7 @@ export type ReceiptInput = { wms_id: string; incoming_date: string; owner: numbe
   incoming_evidence_number: string; invoice_number: string | null; invoice_date: string | null;
   shipper_name: string; items: ItemInput[] };
 export type ReceiptDTO = Scope & { version: number; stock: Control['stock_state']; locked: boolean; send: SendState;
-  observedHttp?: number | null; reason: string | null; receipt: ReceiptInput; actions: { edit: boolean; stockRetry: boolean; submit: boolean; send: boolean } };
+  observedHttp?: number | null; reason: string | null; receipt: ReceiptInput; actions: { edit: boolean; delete: boolean; stockRetry: boolean; submit: boolean; send: boolean } };
 export function scopeFrom(company: number, id: string, input: { incoming_date?: unknown; reference?: unknown }): Scope {
   const date = input.incoming_date; const reference = input.reference;
   if (!/^[1-9]\d*$/.test(id) || Number(id) > 2147483647 || typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)

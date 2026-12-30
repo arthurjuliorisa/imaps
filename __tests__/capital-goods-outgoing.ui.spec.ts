@@ -171,7 +171,7 @@ test('spaced page badges preserve both status dimensions, mixed item rows, exact
     },
     '@/app/components/customs/capital-goods-incoming/ReceiptDialog': { ReceiptDialog: 'ReceiptDialog' },
     '@/app/components/customs/capital-goods-incoming/ImportDialog': { ImportDialog: 'ImportDialog' },
-    ...Object.fromEntries(['ReportLayout','DateRangeFilter','ExportButtons','AddOutCapitalGoodsDialog','ImportCeisaExcelDialog','EditCapitalGoodsTransactionDialog'].map(name => [`@/app/components/customs/${name}`, { [name]: name }])),
+    ...Object.fromEntries(['ReportLayout','DateRangeFilter','ExportButtons','AddOutCapitalGoodsDialog','ImportCeisaExcelDialog','EditCapitalGoodsTransactionDialog','DeleteCapitalGoodsDialog'].map(name => [`@/app/components/customs/${name}`, { [name]: name }])),
     '@/lib/customs/reporting-uom-columns': { reportingUomPdfColumns: (v: any) => v },
     '@/lib/exportUtils': { formatDate: String, exportToExcel: (...args: any[]) => exports.push(args), exportToPDF: (...args: any[]) => exports.push(args) },
     '@/lib/utils/format': { formatQty: String },
@@ -246,7 +246,8 @@ test('spaced page badges preserve both status dimensions, mixed item rows, exact
     const actions = grid.props.columns.find((c: any) => c.field === 'actions');
     for (const record of records) {
       const cells = nodes(actions.renderCell({ row: record }));
-      assert.ok(!cells.some(n => n.type === 'Tooltip' && n.props.title === 'Delete'));
+      // Delete follows the server action: managed unlocked OUT only, never the locked IN or a non-manual legacy row.
+      assert.equal(cells.some(n => n.type === 'IconButton' && n.props['aria-label'] === 'Delete'), record.id.startsWith('OUT-7-'), record.id);
       const managed = cells.find(n => n.type === 'OutgoingStatus');
       if (record.id.startsWith('OUT-7-')) { assert.ok(managed); assert.equal(managed.props.onDelete, undefined); managed.props.onEdit(); }
       if (record.transactionType === 'IN') assert.ok(cells.some(n => n.type === 'ReceiptStatus' && n.props.value.locked));
@@ -254,6 +255,12 @@ test('spaced page badges preserve both status dimensions, mixed item rows, exact
     const editDialog = nodes(render()).find(n => n.type === 'EditCapitalGoodsTransactionDialog');
     assert.equal(editDialog.props.transaction.sourceItemId, 2);
     assert.equal(editDialog.props.managed, value);
+    const removeButton = nodes(actions.renderCell({ row: records[1] })).find(n => n.type === 'IconButton' && n.props['aria-label'] === 'Delete');
+    assert.equal(nodes(render()).some(n => n.type === 'DeleteCapitalGoodsDialog'), false);
+    removeButton.props.onClick();
+    const removeDialog = nodes(render()).find(n => n.type === 'DeleteCapitalGoodsDialog');
+    assert.equal(removeDialog.props.row.sourceItemId, 2); removeDialog.props.onClose();
+    assert.equal(nodes(render()).some(n => n.type === 'DeleteCapitalGoodsDialog'), false);
     const exporter = nodes(tree.props.actions).find(n => n.type === 'ExportButtons'); exporter.props.onExportExcel(); exporter.props.onExportPDF();
     for (const exported of exports) assert.equal(exported[0].length, 4);
     assert.ok('Value Amount' in exports[0][0][0]); assert.ok('Doc Type' in exports[0][0][0]); assert.ok('Recipient Name' in exports[0][0][0]);
@@ -266,6 +273,47 @@ test('spaced page badges preserve both status dimensions, mixed item rows, exact
   } finally { global.fetch = original; h.unmount(); }
 });
 
+
+test('Delete dialog preselects the row item, sends one exact request and never repeats an unconfirmed deletion', async () => {
+  const items = [1, 2].map(id => ({ id, item_type: 'HIBE-M', item_code: `M${id}`, item_name: 'Machine', uom: 'PCS', qty: '1.000', currency: 'USD', amount: '1' }));
+  const original = global.fetch;
+  try {
+    for (const scenario of ['partial', 'document', 'refused', 'lost', 'blocked']) {
+      const h = component('DeleteCapitalGoodsDialog', 'app/components/customs/DeleteCapitalGoodsDialog.tsx'); const calls: any[] = []; const outcomes: any[] = [];
+      global.fetch = (async (url: any, init: any) => {
+        calls.push([init?.method ?? 'GET', String(url), init?.body && JSON.parse(init.body)]);
+        if (init?.method !== 'DELETE') return Response.json({ direction: 'OUT', reference: value.reference, date: value.date, version: 4, items,
+          blocked: scenario === 'blocked' ? 'DOCUMENT_LOCKED' : null, message: scenario === 'blocked' ? 'Locked.' : null });
+        if (scenario === 'lost') throw new Error('network');
+        if (scenario === 'refused') return Response.json({ code: 'STOCK_ALREADY_USED', message: 'Stock was already used.' }, { status: 409 });
+        const ids = JSON.parse(init.body).itemIds; return Response.json({ success: true, reference: value.reference, documentDeleted: ids.length === 2, deleted: items.filter(i => ids.includes(i.id)) });
+      }) as typeof fetch;
+      const props = { row, onClose: () => outcomes.push('closed'), onDeleted: (n: number) => outcomes.push(n) };
+      const render = () => h.render(() => h.exports.DeleteCapitalGoodsDialog(props));
+      const boxes = () => nodes(render()).filter(n => n.type === 'Checkbox');
+      render(); await tick(); await tick();
+      assert.match(calls[0][1], /capital-goods-transactions\/OUT-7-M1-1\?date=2026-12-05&reference=FO-1370-261205-001$/);
+      assert.deepEqual(boxes().map(n => n.props.checked), [false, true, false]);
+      if (scenario === 'blocked') {
+        assert.ok(boxes().every(n => n.props.disabled)); assert.equal(button(render(), 'Delete selected items'), undefined);
+        button(render(), 'Close').props.onClick(); assert.deepEqual(outcomes, ['closed']); assert.equal(calls.length, 1); h.unmount(); continue;
+      }
+      if (scenario === 'document') boxes()[0].props.onChange();
+      const press = button(render(), scenario === 'document' ? 'Delete document' : 'Delete selected items').props.onClick;
+      await Promise.all([press(), press()]);
+      assert.equal(calls.filter(c => c[0] === 'DELETE').length, 1);
+      assert.deepEqual(calls[1][2], { date: value.date, reference: value.reference, version: 4, itemIds: scenario === 'document' ? [1, 2] : [1] });
+      if (scenario === 'partial' || scenario === 'document') assert.deepEqual(outcomes, [scenario === 'document' ? 2 : 1]);
+      else {
+        assert.deepEqual(outcomes, []); assert.equal(button(render(), 'Delete selected items'), undefined);
+        const text = nodes(render()).filter(n => n.type === 'Alert').map(n => [n.props.children].flat().join('')).join(' ');
+        assert.match(text, scenario === 'lost' ? /could not be confirmed/ : /already used/);
+        button(render(), 'Close').props.onClick(); assert.deepEqual(outcomes, [0]);
+      }
+      h.unmount();
+    }
+  } finally { global.fetch = original; }
+});
 
 test('BZ OUT Submit cancel is read-only and confirmation retains exact version and targeted refresh', async () => {
   const h = component(); const original = global.fetch; const calls: any[] = [];

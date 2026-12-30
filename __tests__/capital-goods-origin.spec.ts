@@ -31,7 +31,7 @@ function fixture(config: Record<string, string> = {}) {
   const env = { NEXTAUTH_URL: publicOrigin + '/api/auth', ALLOWED_ORIGINS: 'https://additional.example/app,http://localhost:3000/path',
     CG_IN_CUTOVER_VERIFIED: 'guards-drained-history-acl-uat', CG_IN_ENABLED_COMPANIES: '1370', ...config };
   const state = { authenticated: true, user: { id: 'offline', role: 'USER', companyCode: '1370' } as any,
-    grants: { canView: true, canCreate: true, canEdit: true }, authCalls: 0, menuCalls: 0 };
+    grants: { canView: true, canCreate: true, canEdit: true, canDelete: true, canSend: true }, authCalls: 0, menuCalls: 0 };
   const checkAuth = async () => { state.authCalls++; return { authenticated: state.authenticated, session: { user: state.user }, response: Response.json({}, { status: 401 }) }; };
   const contracts = load('lib/capital-goods-incoming/contracts.ts', {});
   const errors = load('lib/capital-goods-incoming/error-response.ts', {
@@ -99,19 +99,19 @@ test('real authorize preserves Origin-first ordering, session, company, view and
     await assert.rejects(h.auth.authorize(h.request(), 'create'), /COMPANY_REQUIRED/);
   }
   h.state.user.companyCode = '1370';
-  for (const action of ['view', 'create', 'edit', 'submit', 'send']) {
-    h.state.grants = { canView: false, canCreate: true, canEdit: true };
+  for (const action of ['view', 'create', 'edit', 'delete', 'submit', 'send']) {
+    h.state.grants = { canView: false, canCreate: true, canEdit: true, canDelete: true, canSend: true };
     await assert.rejects(h.auth.authorize(h.request(), action), /FORBIDDEN/);
   }
-  for (const action of ['create', 'edit', 'submit', 'send']) {
-    h.state.grants = { canView: true, canCreate: action === 'edit', canEdit: action === 'create' };
+  for (const action of ['create', 'edit', 'delete', 'submit', 'send']) {
+    h.state.grants = { canView: true, canCreate: !['create', 'submit'].includes(action), canEdit: action !== 'edit', canDelete: action !== 'delete', canSend: action !== 'send' };
     await assert.rejects(h.auth.authorize(h.request(), action), /FORBIDDEN/);
   }
   for (const role of ['ADMIN', 'SUPER_ADMIN']) {
     h.state.user.role = role;
     assert.equal((await h.auth.authorize(h.request(), 'send')).company, 1370);
   }
-  h.state.user.role = 'USER'; h.state.grants = { canView: true, canCreate: true, canEdit: true };
+  h.state.user.role = 'USER'; h.state.grants = { canView: true, canCreate: true, canEdit: true, canDelete: true, canSend: true };
   assert.equal((await h.auth.authorize(h.request(null, { method: 'GET' }), 'view')).company, 1370);
 });
 
@@ -243,7 +243,7 @@ test('OUT managed Save and real multipart CEISA Import reach configured guard; u
 
 test('OUT exact-child Edit retains control selection, version and lock rejection after real guard', async () => {
   const h = fixture(); const f = outHarness(h);
-  const route = load(root + outgoing + '[id]/route.ts', f.imports);
+  const route = load(root + outgoing + '[id]/route.ts', { ...f.imports, '@/lib/capital-goods-delete/service': {} });
   const run = (origin: string, version = 2) => route.PUT(h.request(origin, { method: 'PUT', body: JSON.stringify({ qty: 1, version, itemId: 999 }) }), { params: Promise.resolve({ id: 'OUT-7-child' }) });
   const denied = await run('https://evil.example'); assert.equal(denied.status, 403); assert.equal((await denied.json()).code, 'INVALID_ORIGIN');
   const exact = await run(publicOrigin); assert.equal(exact.status, 400); assert.equal((await exact.json()).code, 'EXACT_CHILD_REQUIRED');

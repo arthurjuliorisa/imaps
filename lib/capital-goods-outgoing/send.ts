@@ -197,7 +197,7 @@ export async function outgoingResendEvidence(db: DB, company: number, ids: bigin
 export async function sendOutgoing(db: PrismaClient, actor: Actor, scope: Scope, version: number, manual?: { parent: bigint; reason: string; commitment: boolean }) {
   if (manual && (manual.commitment !== true || typeof manual.reason !== 'string' || !manual.reason.trim() || manual.reason.length > 500
     || manual.reason !== manual.reason.trim() || /[\u0000-\u001f]/.test(manual.reason))) fail('MANUAL_RESEND_CONFIRMATION_REQUIRED', 400);
-  if (scope.company !== actor.company || !actor.grants.canView || (!manual && !actor.grants.canCreate) || !actor.grants.canEdit) fail('FORBIDDEN', 403);
+  if (scope.company !== actor.company || !actor.grants.canView || !actor.grants.canSend) fail('FORBIDDEN', 403);
   const config = resolveInswCompanyConfig(actor.company);
   const destination = config.useTestMode ? 'TEST' : 'REAL';
   const service = new INSWIntegrationService(config.apiKey, config.uniqueKey, config.useTestMode);

@@ -350,11 +350,11 @@ test('INSW list handler scopes the page and starts queue projection and resend c
   const success = { id: '3', transaction_type: 'incoming', queue_id: 'past', insw_status: 'SUCCESS' };
   const logs = [pending, actionable, success];
   const db = {};
-  let canEdit = true;
+  let canSend = true;
   const h = component('InswLogs', 'app/api/insw/logs/route.ts', {
     'next/server': { NextResponse: Response },
     '@/lib/db/prisma': { prisma: db },
-    '@/lib/insw-auth': { checkInswAuth: async () => ({ authenticated: true, session: 'session', grants: { canEdit } }) },
+    '@/lib/insw-auth': { checkInswAuth: async () => ({ authenticated: true, session: 'session', grants: { canEdit: true, canSend } }) },
     '@/lib/company-validation': { validateCompanyCode: (s: string) => { assert.equal(s, 'session'); return { success: true, companyCode: 1370 }; } },
     '@/lib/insw-queue/operational-logs': {
       operationalLogRows: async (client: unknown, filters: unknown) => { assert.equal(client, db); calls.push(filters); return { total: 51, logs }; },
@@ -380,7 +380,7 @@ test('INSW list handler scopes the page and starts queue projection and resend c
   assert.deepEqual(body.data.map((log: any) => [log.id, log.can_resend, log.current_queue]), [
     ['queue:abc', false, { resolve_eligible: true }], ['4', true, null], ['3', false, null],
   ]);
-  canEdit = false;
+  canSend = false;
   const viewer = await (await h.exports.GET(request)).json();
   assert.ok(viewer.data.every((log: any) => !log.can_resend));
   assert.equal(calls.filter(c => c === 'eligibility').length, 1);

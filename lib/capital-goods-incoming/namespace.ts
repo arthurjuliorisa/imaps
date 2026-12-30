@@ -80,7 +80,8 @@ export async function assertNoOrphanDelivery(db: DB, company: number) {
     AS conflict`;
   if (row?.conflict !== false) fail('ORPHAN_HISTORY_REVIEW_REQUIRED');
 }
-export async function assertNoWmsHistory(db: DB, company: number, reference: string, id: number, tracking: bigint | null = null) {
+/** Exact WMS or INSW history of one incoming document. Unknown evidence counts as history. */
+export async function incomingHistoryExists(db: DB, company: number, reference: string, id: number, tracking: bigint | null = null): Promise<boolean> {
   const ref = foldedReference(reference);
   const [row] = await db.$queryRaw<{ conflict: boolean }[]>(Prisma.sql`SELECT
     EXISTS(SELECT 1 FROM wms_transmission_logs WHERE (company_code = ${company} OR company_code IS NULL OR wms_request_payload->>'company_code' = ${String(company)})
@@ -92,7 +93,10 @@ export async function assertNoWmsHistory(db: DB, company: number, reference: str
       AND (${sqlFold(Prisma.sql`wms_id`)} = ${ref} OR transaction_type IN ('incoming','capital_goods_in') AND transaction_id = ${id}
         OR ${sqlFold(Prisma.sql`metadata->>'reference'`)} = ${ref}
         OR EXISTS(SELECT 1 FROM jsonb_path_query(insw_request_payload, '$.data[*].dokumenKegiatan[*].nomorDokKegiatan') v(value) WHERE ${sqlFold(Prisma.sql`value #>> '{}'`)} = ${ref}))) AS conflict`);
-  if (row?.conflict !== false) fail('WMS_HISTORY_RECONCILIATION_REQUIRED');
+  return row?.conflict !== false;
+}
+export async function assertNoWmsHistory(db: DB, company: number, reference: string, id: number, tracking: bigint | null = null) {
+  if (await incomingHistoryExists(db, company, reference, id, tracking)) fail('WMS_HISTORY_RECONCILIATION_REQUIRED');
   await assertNoOrphanDelivery(db, company);
 }
 /** FI recovery is evidence-based, never prefix adoption. No new HTTP exception. */

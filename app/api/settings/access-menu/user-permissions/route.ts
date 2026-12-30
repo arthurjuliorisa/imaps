@@ -17,6 +17,7 @@ interface UserPermission {
   canCreate: boolean;
   canEdit: boolean;
   canDelete: boolean;
+  canSend: boolean;
 }
 
 /**
@@ -72,6 +73,7 @@ export async function GET(request: NextRequest) {
       canCreate: menu.user_access_menus[0]?.can_create ?? false,
       canEdit: menu.user_access_menus[0]?.can_edit ?? false,
       canDelete: menu.user_access_menus[0]?.can_delete ?? false,
+      canSend: menu.user_access_menus[0]?.can_send ?? false,
     }));
 
     return NextResponse.json(permissions);
@@ -88,7 +90,7 @@ export async function GET(request: NextRequest) {
  * Request body:
  * - userId: string (required)
  * - permissions: UserPermission[] (required)
- *   Each permission: { menuId, canView, canCreate, canEdit, canDelete }
+ *   Each permission: { menuId, canView, canCreate, canEdit, canDelete, canSend }
  */
 export async function POST(request: NextRequest) {
   try {
@@ -147,6 +149,7 @@ export async function POST(request: NextRequest) {
           can_create: p.canCreate ?? false,
           can_edit: p.canEdit ?? false,
           can_delete: p.canDelete ?? false,
+          can_send: p.canSend ?? false,
           updated_at: new Date(),
         })),
       });

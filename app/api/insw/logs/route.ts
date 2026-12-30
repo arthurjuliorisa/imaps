@@ -69,13 +69,13 @@ export async function GET(request: Request) {
     // Both lookups need the page identities, but neither depends on the other.
     const [states, eligible] = await Promise.all([
       currentQueueStates(prisma, companyCode, logs.flatMap(log => log.queue_id ? [log.queue_id] : [])),
-      authCheck.grants.canEdit ? logResendEligibility(prisma, companyCode, logs) : new Set<string>(),
+      authCheck.grants.canSend ? logResendEligibility(prisma, companyCode, logs) : new Set<string>(),
     ]);
     const serializedLogs = logs.map((log) => ({
       ...log,
       id: log.id.toString(),
       current_queue: log.queue_id ? states.get(log.queue_id) ?? null : null,
-      can_resend: authCheck.grants.canEdit && eligible.has(log.id.toString()),
+      can_resend: authCheck.grants.canSend && eligible.has(log.id.toString()),
     }));
 
     // Calculate pagination metadata
